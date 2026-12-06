@@ -139,6 +139,10 @@ static volatile LONG g_BootRuns;
 static volatile LONG g_SmbiosReapplies;
 static volatile LONG g_BootSectorsPatched;
 static volatile LONG g_SmbiosBuildStatus;
+/* 0 until the physical firmware table is replaced; the status is published so
+   a failed patch is a number to read instead of a mystery. */
+static volatile LONG g_PhysSmbiosStatus = STATUS_UNSUCCESSFUL;
+static volatile LONG g_PhysSmbiosPatched;
 /* The finished table from user mode, published at every boot. */
 static PUCHAR g_ServedSmbios;
 static ULONG g_ServedSmbiosLength;
@@ -365,6 +369,7 @@ static const FLT_REGISTRATION HwidFltRegistration = {
 static NTSTATUS HwidSpoofBootSector(_In_ struct _HWID_FILTER *Filter, _In_ PIRP Irp);
 static VOID HwidCaptureOriginalSmbios(VOID);
 static NTSTATUS HwidPublishSmbios(_In_ const HWID_CONFIG *Config);
+static NTSTATUS HwidPatchPhysicalSmbios(VOID);
 static VOID HwidAttachAll(VOID);
 static VOID HwidApplyVolumeSerials(VOID);
 static BOOLEAN HwidLockedVolumeSerial(_In_ ULONG VolumeIndex, _Out_ PULONG Serial);
@@ -2118,6 +2123,8 @@ static NTSTATUS HwidGetStatus(_Out_ PHWID_STATUS StatusReport)
     }
     StatusReport->SmbiosOriginBytes = g_OriginalSmbiosLength;
     StatusReport->SmbiosBuildStatus = g_SmbiosBuildStatus;
+    StatusReport->PhysSmbiosStatus = g_PhysSmbiosStatus;
+    StatusReport->PhysSmbiosPatched = (ULONG)g_PhysSmbiosPatched;
     for (ULONG Index = 0; Index < 4; Index++) {
         StatusReport->VolumeAttachStatus[Index] = g_VolumeAttachStatus[2 + Index];
     }
@@ -2254,6 +2261,108 @@ static VOID HwidLoadServedSmbios(VOID)
     ZwClose(Key);
 }
 
+/*
+ * The registry copy at mssmbios\Data\SMBiosData is only what this driver
+ * wrote. Every consumer that asks the kernel - GetSystemFirmwareTable, WMI,
+ * msinfo32 - gets the firmware table Windows copied out of physical memory at
+ * boot, so the board, the serials and the memory part numbers stay real until
+ * that copy is replaced. This walks the legacy 64K BIOS area for the SMBIOS
+ * entry point and overwrites the table in place.
+ *
+ * Only the served table is written, and only when it fits inside the region
+ * the entry point reports: parsers stop at the type 127 terminator, so a
+ * shorter table leaves nothing readable behind and the entry point can stay
+ * exactly as firmware wrote it.
+ */
+static NTSTATUS HwidPatchPhysicalSmbios(VOID)
+{
+    PHYSICAL_ADDRESS Physical;
+    PUCHAR LowMemory = NULL;
+    PUCHAR Served = NULL;
+    PUCHAR Region = NULL;
+    ULONG ServedLength = 0;
+    ULONG RegionLength = 0;
+    ULONGLONG TableAddress = 0;
+    ULONGLONG TableLength = 0;
+    SIZE_T MappedLength;
+    PUCHAR Anchor = NULL;
+    NTSTATUS Status = STATUS_NOT_FOUND;
+
+    ExAcquireResourceSharedLite(&g_SmbiosLock, TRUE);
+    if (g_ServedSmbios != NULL && g_ServedSmbiosLength >= 32) {
+        ServedLength = g_ServedSmbiosLength;
+        Served = ExAllocatePool2(POOL_FLAG_NON_PAGED, ServedLength, HWID_TAG);
+        if (Served != NULL) {
+            RtlCopyMemory(Served, g_ServedSmbios, ServedLength);
+        }
+    }
+    ExReleaseResourceLite(&g_SmbiosLock);
+    if (Served == NULL) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    Physical.QuadPart = 0xF0000;
+    LowMemory = (PUCHAR)MmMapIoSpace(Physical, 0x10000, MmCached);
+    if (LowMemory == NULL) {
+        ExFreePoolWithTag(Served, HWID_TAG);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    /* SMBIOS 3.0 entry point first, legacy 2.1 entry point second. */
+    for (ULONG Offset = 0; Offset + 0x20 <= 0x10000; Offset += 16) {
+        if (RtlEqualMemory(LowMemory + Offset, "_SM3_", 5)) {
+            Anchor = LowMemory + Offset;
+            RtlCopyMemory(&TableLength, Anchor + 0x0C, sizeof(ULONG));
+            RtlCopyMemory(&TableAddress, Anchor + 0x10, sizeof(ULONGLONG));
+            break;
+        }
+    }
+    if (Anchor == NULL) {
+        for (ULONG Offset = 0; Offset + 0x20 <= 0x10000; Offset += 16) {
+            if (RtlEqualMemory(LowMemory + Offset, "_SM_", 4)) {
+                ULONG LegacyAddress = 0;
+                ULONG LegacyLength = 0;
+                Anchor = LowMemory + Offset;
+                RtlCopyMemory(&LegacyLength, Anchor + 0x1C, sizeof(ULONG));
+                RtlCopyMemory(&LegacyAddress, Anchor + 0x18, sizeof(ULONG));
+                TableLength = LegacyLength;
+                TableAddress = LegacyAddress;
+                break;
+            }
+        }
+    }
+    MmUnmapIoSpace(LowMemory, 0x10000);
+
+    if (Anchor == NULL || TableAddress == 0 || TableLength < 64 ||
+        TableLength > 0x100000ULL || ServedLength > TableLength) {
+        ExFreePoolWithTag(Served, HWID_TAG);
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    MappedLength = (SIZE_T)ROUND_TO_PAGES(TableLength);
+    Physical.QuadPart = (LONGLONG)TableAddress;
+    Region = (PUCHAR)MmMapIoSpace(Physical, MappedLength, MmCached);
+    if (Region == NULL) {
+        ExFreePoolWithTag(Served, HWID_TAG);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    /* A real table starts with a structure header, never with the terminator. */
+    if (Region[0] == 0x7F || Region[1] < 4) {
+        MmUnmapIoSpace(Region, MappedLength);
+        ExFreePoolWithTag(Served, HWID_TAG);
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    RtlCopyMemory(Region, Served, ServedLength);
+    MmUnmapIoSpace(Region, MappedLength);
+    ExFreePoolWithTag(Served, HWID_TAG);
+
+    (VOID)InterlockedIncrement(&g_PhysSmbiosPatched);
+    Status = STATUS_SUCCESS;
+    return Status;
+}
+
 static NTSTATUS HwidSetSmbiosTable(_In_reads_bytes_(Length) const UCHAR *Table, ULONG Length)
 {
     PUCHAR Copy;
@@ -2337,6 +2446,9 @@ static NTSTATUS HwidPublishSmbios(_In_ const HWID_CONFIG *Config)
             if (Old != NULL) {
                 ExFreePoolWithTag(Old, HWID_TAG);
             }
+            /* The registry copy is not what anything reads: replace the
+               firmware table in memory too, so kernel consumers see it. */
+            g_PhysSmbiosStatus = HwidPatchPhysicalSmbios();
             return STATUS_SUCCESS;
         }
         ExFreePoolWithTag(Served, HWID_TAG);

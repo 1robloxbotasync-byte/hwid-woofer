@@ -534,6 +534,8 @@ int DoStatus(const Options& options)
     util::Logf(util::Level::Info, L"  smbios reapplies   %lu (boot self-repair)", status.SmbiosReapplies);
     util::Logf(util::Level::Info, L"  self-repair passes %lu", status.BootRuns);
     util::Logf(util::Level::Info, L"  boot sectors       %lu patched", status.BootSectorsPatched);
+    util::Logf(util::Level::Info, L"  physical smbios    0x%08lX, %lu patch(es)",
+               static_cast<unsigned long>(status.PhysSmbiosStatus), status.PhysSmbiosPatched);
     util::Logf(util::Level::Info, L"  firmware originals %lu bytes, build status 0x%08lX",
                status.SmbiosOriginBytes, static_cast<unsigned long>(status.SmbiosBuildStatus));
     util::Logf(util::Level::Info, L"  disk attach        0:0x%08lX 1:0x%08lX 2:0x%08lX 3:0x%08lX",

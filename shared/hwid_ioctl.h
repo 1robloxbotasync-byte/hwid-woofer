@@ -152,6 +152,11 @@ typedef struct _HWID_STATUS {
     ULONG BootSectorsPatched;
     ULONG SmbiosOriginBytes;
     LONG SmbiosBuildStatus;
+    /* Result of replacing the physical firmware table, and how many times it
+       has been replaced. Non-zero without a patch means the kernel still
+       serves the board's real SMBIOS. */
+    LONG PhysSmbiosStatus;
+    ULONG PhysSmbiosPatched;
     /* Last attach result per disk: 0 means attached, anything else is the
        status IoGetDeviceObjectPointer / object creation returned. */
     ULONG DiskAttachStatus[4];

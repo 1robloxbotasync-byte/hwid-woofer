@@ -161,18 +161,10 @@ void AddFirmwareString(std::vector<FirmwareField>& fields, const wchar_t* name,
     }
 }
 
-std::vector<FirmwareField> ReadFirmwareFields(const Identity& identity)
+std::vector<FirmwareField> FieldsFromTable(const std::vector<uint8_t>& data,
+                                           const Identity& identity)
 {
     std::vector<FirmwareField> fields;
-
-    DWORD type = 0;
-    std::vector<uint8_t> data;
-    bool present = false;
-    std::wstring error;
-    if (!ReadRawValue(kSmbiosKey, L"SMBiosData", type, data, present, error) || !present ||
-        data.size() < 16) {
-        return fields;
-    }
 
     /*
      * mssmbios stores an 8-byte header before the table on some builds. Walk
@@ -297,6 +289,42 @@ std::vector<FirmwareField> ReadFirmwareFields(const Identity& identity)
     }
 
     return fields;
+}
+
+/* The copy this driver wrote into mssmbios\Data. */
+std::vector<FirmwareField> ReadFirmwareFields(const Identity& identity)
+{
+    DWORD type = 0;
+    std::vector<uint8_t> data;
+    bool present = false;
+    std::wstring error;
+    if (!ReadRawValue(kSmbiosKey, L"SMBiosData", type, data, present, error) || !present ||
+        data.size() < 16) {
+        return {};
+    }
+    return FieldsFromTable(data, identity);
+}
+
+/*
+ * What the kernel itself serves. GetSystemFirmwareTable returns the table
+ * Windows copied out of physical memory at boot - the same source WMI,
+ * msinfo32 and most fingerprints read. Checking only the registry copy says
+ * nothing about what a checker sees, which is how a real-looking "firmware
+ * reads profile" line coexisted with a real board in Win32_BIOS.
+ */
+std::vector<FirmwareField> ReadKernelFirmwareFields(const Identity& identity)
+{
+    const DWORD size = GetSystemFirmwareTable('RSMB', 0, nullptr, 0);
+    if (size < 32) {
+        return {};
+    }
+    std::vector<uint8_t> data(size, 0);
+    const DWORD read = GetSystemFirmwareTable('RSMB', 0, data.data(), size);
+    if (read < 32) {
+        return {};
+    }
+    data.resize(read);
+    return FieldsFromTable(data, identity);
 }
 
 } // namespace
@@ -535,6 +563,22 @@ bool Verifier::Compare(const Identity& identity, std::vector<std::wstring>& prob
             noteProfile(L"firmware " + field.name, field.expected);
         } else {
             noteReal(L"firmware " + field.name, field.live);
+        }
+    }
+
+    /*
+     * The kernel table is the one that matters. Never masked as "profile"
+     * unless the kernel also agrees.
+     */
+    const std::vector<FirmwareField> kernel = ReadKernelFirmwareFields(identity);
+    if (kernel.empty()) {
+        util::Log(util::Level::Info, L"  kernel firmware        not readable");
+    }
+    for (const FirmwareField& field : kernel) {
+        if (util::SameId(field.live, field.expected)) {
+            noteProfile(L"kernel firmware " + field.name, field.expected);
+        } else {
+            noteReal(L"kernel firmware " + field.name, field.live);
         }
     }
 
