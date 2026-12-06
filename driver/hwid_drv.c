@@ -28,6 +28,11 @@
  * Some SDK/WDK builds no longer ship the SMART IOCTL even though storahci
  * still implements it. The value is fixed by the ABI.
  */
+/* Not declared by ntddk.h, but exported by the object manager. */
+NTSTATUS NTAPI ObQueryNameString(_In_ PVOID Object,
+                                 _Out_writes_bytes_(Length) POBJECT_NAME_INFORMATION ObjectNameInfo,
+                                 _In_ ULONG Length, _Out_ PULONG ReturnLength);
+
 #ifndef IOCTL_SMART_RCV_DRIVE_DATA
 #define IOCTL_SMART_RCV_DRIVE_DATA \
     CTL_CODE(IOCTL_DISK_BASE, 0x001E, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
@@ -132,10 +137,13 @@ static const GUID HwidDiskInterface =
 static const GUID HwidVolumeInterface =
     {0x53f5630d, 0xb6bf, 0x11d0, {0x94, 0xf2, 0x00, 0xa0, 0xc9, 0x1e, 0xfb, 0x8b}};
 static ULONG g_DiskAttachStatus[HWID_MAX_DISKS];
+static WCHAR g_DiskPrefix[HWID_MAX_DISKS][128];
 static volatile LONG g_BootRuns;
 static volatile LONG g_SmbiosReapplies;
 static volatile LONG g_BootSectorsPatched;
 static volatile LONG g_SmbiosBuildStatus;
+static volatile LONG g_SmbiosOpenStatus;
+static volatile LONG g_SmbiosWriteStatus;
 
 /* Query counters, reported through HWID_IOCTL_GET_STATUS. */
 static volatile LONG g_VolumeQueries;
@@ -685,13 +693,15 @@ static NTSTATUS HwidWriteSmbiosValue(_In_reads_bytes_(Length) PVOID Data, ULONG 
     InitializeObjectAttributes(&Attributes, &KeyName,
                                OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
 
-    Status = ZwOpenKey(&Key, KEY_SET_VALUE, &Attributes);
+    Status = ZwOpenKey(&Key, KEY_ALL_ACCESS, &Attributes);
+    g_SmbiosOpenStatus = Status;
     if (!NT_SUCCESS(Status)) {
         return Status;
     }
 
     RtlInitUnicodeString(&ValueName, L"SMBiosData");
     Status = ZwSetValueKey(&Key, &ValueName, 0, REG_BINARY, Data, Length);
+    g_SmbiosWriteStatus = Status;
     ZwClose(Key);
     return Status;
 }
@@ -1416,17 +1426,79 @@ static NTSTATUS HwidAttachFilter(
  * skipped; a second filter stacked on the first would patch the same buffer
  * twice and show up as two filters in the status report.
  */
+/*
+ * Names of a disk device, resolved through the PhysicalDrive alias. Prefix is
+ * the device name with its last component removed, which is where the
+ * partition devices of that disk live.
+ */
+static BOOLEAN HwidDiskDeviceNames(_In_ ULONG Disk, _Out_writes_z_(DeviceChars) PWSTR DeviceName,
+                                   _In_ SIZE_T DeviceChars,
+                                   _Out_writes_z_(PrefixChars) PWSTR Prefix,
+                                   _In_ SIZE_T PrefixChars)
+{
+    WCHAR Alias[64];
+    UNICODE_STRING Name;
+    PFILE_OBJECT FileObject = NULL;
+    PDEVICE_OBJECT Device = NULL;
+    NTSTATUS Status;
+    UCHAR Buffer[256];
+    POBJECT_NAME_INFORMATION Info = (POBJECT_NAME_INFORMATION)Buffer;
+    ULONG Returned = 0;
+    USHORT Chars;
+
+    RtlStringCchPrintfW(Alias, RTL_NUMBER_OF(Alias), L"\\??\\PhysicalDrive%lu", Disk);
+    RtlInitUnicodeString(&Name, Alias);
+    Status = IoGetDeviceObjectPointer(&Name, FILE_READ_ATTRIBUTES, &FileObject, &Device);
+    if (!NT_SUCCESS(Status)) {
+        return FALSE;
+    }
+
+    RtlZeroMemory(Buffer, sizeof(Buffer));
+    Status = ObQueryNameString(Device, Info, sizeof(Buffer), &Returned);
+    ObDereferenceObject(FileObject);
+    if (!NT_SUCCESS(Status) || Info->Name.Length == 0) {
+        return FALSE;
+    }
+
+    Chars = Info->Name.Length / sizeof(WCHAR);
+    if ((SIZE_T)Chars >= DeviceChars) {
+        return FALSE;
+    }
+    RtlStringCchCopyNW(DeviceName, DeviceChars, Info->Name.Buffer, Chars);
+    while (Chars > 0 && Info->Name.Buffer[Chars - 1] != L'\\') {
+        Chars--;
+    }
+    if (Chars > 0) {
+        Chars--;
+    }
+    RtlStringCchCopyNW(Prefix, PrefixChars, Info->Name.Buffer, Chars);
+    return TRUE;
+}
+
 static VOID HwidAttachAll(VOID)
 {
     WCHAR NameBuffer[128];
 
     for (ULONG Disk = 0; Disk < HWID_MAX_DISKS; Disk++) {
         if (!g_DiskAttached[Disk]) {
-            NTSTATUS DiskStatus;
+            WCHAR DeviceName[128];
+            WCHAR Prefix[128];
+            NTSTATUS DiskStatus = STATUS_OBJECT_NAME_NOT_FOUND;
 
-            (VOID)RtlStringCchPrintfW(NameBuffer, RTL_NUMBER_OF(NameBuffer),
-                                      L"\\Device\\Harddisk%lu\\DR0", Disk);
-            DiskStatus = HwidAttachFilter(NameBuffer, HwidFilterDisk, Disk, 0, 0);
+            /*
+             * Resolve through the PhysicalDrive alias. A USB disk is not
+             * necessarily \Device\Harddisk<N>\DR<N>: the DR number counts
+             * device instances, not disks, so the hard-coded name missed the
+             * USB drive entirely (STATUS_OBJECT_NAME_NOT_FOUND).
+             */
+            if (HwidDiskDeviceNames(Disk, DeviceName, RTL_NUMBER_OF(DeviceName), Prefix,
+                                    RTL_NUMBER_OF(Prefix))) {
+                DiskStatus = HwidAttachFilter(DeviceName, HwidFilterDisk, Disk, 0, 0);
+                if (NT_SUCCESS(DiskStatus)) {
+                    (VOID)RtlStringCchCopyW(g_DiskPrefix[Disk],
+                                            RTL_NUMBER_OF(g_DiskPrefix[Disk]), Prefix);
+                }
+            }
             g_DiskAttachStatus[Disk] = (ULONG)DiskStatus;
             if (NT_SUCCESS(DiskStatus)) {
                 g_DiskAttached[Disk] = TRUE;
@@ -1437,8 +1509,7 @@ static VOID HwidAttachAll(VOID)
 
             for (ULONG Partition = 1; Partition <= HWID_MAX_PARTITIONS; Partition++) {
                 (VOID)RtlStringCchPrintfW(NameBuffer, RTL_NUMBER_OF(NameBuffer),
-                                          L"\\Device\\Harddisk%lu\\Partition%lu", Disk,
-                                          Partition);
+                                          L"%s\\Partition%lu", g_DiskPrefix[Disk], Partition);
                 if (NT_SUCCESS(HwidAttachFilter(NameBuffer, HwidFilterPartition, Disk,
                                                  Partition, 0))) {
                     any = TRUE;
@@ -1826,6 +1897,8 @@ static NTSTATUS HwidGetStatus(_Out_ PHWID_STATUS StatusReport)
     }
     StatusReport->SmbiosOriginBytes = g_OriginalSmbiosLength;
     StatusReport->SmbiosBuildStatus = g_SmbiosBuildStatus;
+    StatusReport->SmbiosOpenStatus = g_SmbiosOpenStatus;
+    StatusReport->SmbiosWriteStatus = g_SmbiosWriteStatus;
 
     KeAcquireSpinLock(&g_ConfigLock, &OldIrql);
     StatusReport->ConfigVersion = g_Config.Version;

@@ -536,6 +536,9 @@ int DoStatus(const Options& options)
     util::Logf(util::Level::Info, L"  disk attach        0:0x%08lX 1:0x%08lX 2:0x%08lX 3:0x%08lX",
                status.DiskAttachStatus[0], status.DiskAttachStatus[1], status.DiskAttachStatus[2],
                status.DiskAttachStatus[3]);
+    util::Logf(util::Level::Info, L"  smbios write       open 0x%08lX set 0x%08lX",
+               static_cast<unsigned long>(status.SmbiosOpenStatus),
+               static_cast<unsigned long>(status.SmbiosWriteStatus));
     return 0;
 }
 

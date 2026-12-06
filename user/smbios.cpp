@@ -467,6 +467,38 @@ bool SaveOriginals(const Originals& originals, std::wstring& error)
     return true;
 }
 
+/*
+ * schtasks reports the real reason ("The task XML contains a value which is
+ * incorrectly formatted...") on stdout, so the caller gets a capture file
+ * instead of a bare exit code.
+ */
+std::wstring ToolOutputPath()
+{
+    wchar_t buffer[MAX_PATH];
+    const DWORD length = GetTempPathW(MAX_PATH, buffer);
+    std::wstring path = (length > 0) ? std::wstring(buffer, length) : std::wstring(L".\\");
+    path += L"hwidspoof-tool.txt";
+    return path;
+}
+
+bool ReadCapturedOutput(const std::wstring& path)
+{
+    std::vector<uint8_t> bytes;
+    if (!util::ReadAllBytes(path, bytes) || bytes.empty()) {
+        return false;
+    }
+    std::wstring text;
+    if (bytes.size() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE) {
+        const size_t units = (bytes.size() - 2) / 2;
+        text.assign(units, L'\0');
+        memcpy(text.data(), bytes.data() + 2, units * sizeof(wchar_t));
+    } else {
+        text.assign(bytes.begin(), bytes.end());
+    }
+    util::Logf(util::Level::Warn, L"    schtasks: %ls", text.c_str());
+    return true;
+}
+
 bool RunTool(const std::wstring& commandLine, DWORD& exitCode, std::wstring& error)
 {
     std::vector<wchar_t> buffer(commandLine.begin(), commandLine.end());
@@ -474,11 +506,32 @@ bool RunTool(const std::wstring& commandLine, DWORD& exitCode, std::wstring& err
 
     STARTUPINFOW startup{};
     startup.cb = sizeof(startup);
+
+    const std::wstring capture = ToolOutputPath();
+    HANDLE output = INVALID_HANDLE_VALUE;
+    SECURITY_ATTRIBUTES inherit{sizeof(inherit), nullptr, TRUE};
+    output = CreateFileW(capture.c_str(), GENERIC_WRITE, FILE_SHARE_READ, &inherit,
+                         CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (output != INVALID_HANDLE_VALUE) {
+        startup.dwFlags |= STARTF_USESTDHANDLES;
+        startup.hStdOutput = output;
+        startup.hStdError = output;
+        startup.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    }
+
     PROCESS_INFORMATION process{};
-    if (!CreateProcessW(nullptr, buffer.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
-                        nullptr, nullptr, &startup, &process)) {
+    const BOOL started = CreateProcessW(nullptr, buffer.data(), nullptr, nullptr,
+                                        output != INVALID_HANDLE_VALUE, CREATE_NO_WINDOW,
+                                        nullptr, nullptr, &startup, &process);
+    if (!started) {
+        if (output != INVALID_HANDLE_VALUE) {
+            CloseHandle(output);
+        }
         error = L"Cannot run schtasks: " + util::FormatWin32Error(GetLastError());
         return false;
+    }
+    if (output != INVALID_HANDLE_VALUE) {
+        CloseHandle(output);
     }
     WaitForSingleObject(process.hProcess, 30000);
     DWORD code = 1;
@@ -486,6 +539,10 @@ bool RunTool(const std::wstring& commandLine, DWORD& exitCode, std::wstring& err
     CloseHandle(process.hThread);
     CloseHandle(process.hProcess);
     exitCode = code;
+    if (code != 0) {
+        (void)ReadCapturedOutput(capture);
+    }
+    DeleteFileW(capture.c_str());
     return true;
 }
 
