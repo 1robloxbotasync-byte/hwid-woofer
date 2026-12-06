@@ -22,6 +22,16 @@ constexpr wchar_t kRestoreTaskName[] = L"HWID Spoofer Temp Restore";
 constexpr char kMagic[8] = {'H', 'W', 'S', 'M', 'B', 'I', 'O', '1'};
 constexpr uint32_t kFormat = 1;
 constexpr uint32_t kOwned = 1u << 0;
+/* Sealed for the machine instead of the installing user: the boot task that
+   reverts a temporary identity runs as SYSTEM and can only open that form. */
+constexpr uint32_t kMachineScoped = 1u << 1;
+
+/* Originals live in ProgramData: a SYSTEM boot task must be able to read
+   them, and a file inside a user profile is not a promise of that. */
+std::wstring MachineOriginalsPath()
+{
+    return L"C:\\ProgramData\\HwidSpoof\\smbios_orig.bin";
+}
 
 constexpr size_t kMaxStructures = 512;
 constexpr size_t kMaxStrings = 256;
@@ -431,7 +441,15 @@ bool LoadOriginals(Originals& originals, bool& present, std::wstring& error)
     }
 
     const std::vector<uint8_t> blob(file.data() + blobOffset, file.data() + blobOffset + length);
-    if (!util::UnprotectForUser(blob, originals.bytes) || originals.bytes.empty()) {
+    const bool machine = (flags & kMachineScoped) != 0;
+    bool opened = machine ? util::UnprotectForMachine(blob, originals.bytes)
+                          : util::UnprotectForUser(blob, originals.bytes);
+    if (!opened) {
+        /* Older files carry no scope bit and the reverse case exists too. */
+        opened = machine ? util::UnprotectForUser(blob, originals.bytes)
+                         : util::UnprotectForMachine(blob, originals.bytes);
+    }
+    if (!opened || originals.bytes.empty()) {
         error = L"SMBIOS originals cannot be decrypted by this account";
         return false;
     }
@@ -439,9 +457,16 @@ bool LoadOriginals(Originals& originals, bool& present, std::wstring& error)
     return true;
 }
 
+/*
+ * The originals have to be readable at boot by a SYSTEM task, so they live in
+ * ProgramData and are sealed machine-wide. The old location in the user's
+ * executable folder is only a fallback for a non-elevated run.
+ */
 bool SaveOriginals(const Originals& originals, std::wstring& error)
 {
-    const std::vector<uint8_t> blob = util::ProtectForUser(originals.bytes);
+    const bool machine = util::EnsureProgramDataFolder();
+    const std::vector<uint8_t> blob =
+        machine ? util::ProtectForMachine(originals.bytes) : util::ProtectForUser(originals.bytes);
     if (blob.empty()) {
         error = L"CryptProtectData failed for the SMBIOS originals";
         return false;
@@ -450,7 +475,7 @@ bool SaveOriginals(const Originals& originals, std::wstring& error)
     std::vector<uint8_t> file;
     file.insert(file.end(), kMagic, kMagic + sizeof(kMagic));
     const uint32_t format = kFormat;
-    const uint32_t flags = originals.owned ? kOwned : 0;
+    const uint32_t flags = (originals.owned ? kOwned : 0) | (machine ? kMachineScoped : 0);
     const uint32_t length = static_cast<uint32_t>(blob.size());
     const uint8_t* parts[3] = {reinterpret_cast<const uint8_t*>(&format),
                                reinterpret_cast<const uint8_t*>(&flags),
@@ -460,11 +485,38 @@ bool SaveOriginals(const Originals& originals, std::wstring& error)
     }
     file.insert(file.end(), blob.begin(), blob.end());
 
-    if (!util::WriteAllBytes(OriginalsPath(), file)) {
-        error = L"Cannot write " + OriginalsPath();
+    const std::wstring target = machine ? MachineOriginalsPath() : OriginalsPath();
+    if (!util::WriteAllBytes(target, file)) {
+        error = L"Cannot write " + target;
         return false;
     }
     return true;
+}
+
+/*
+ * Moves originals written by an earlier build (user folder, user-scoped) to
+ * the machine location so the boot task can open them. Leaves the old file in
+ * place if anything fails, because it is the only copy of the real table.
+ */
+void MigrateOriginals()
+{
+    const std::wstring machine = MachineOriginalsPath();
+    if (util::FileExists(machine) || !util::EnsureProgramDataFolder()) {
+        return;
+    }
+    Originals originals;
+    bool present = false;
+    std::wstring error;
+    if (!LoadOriginals(originals, present, error) || !present || originals.bytes.empty()) {
+        return;
+    }
+    if (!SaveOriginals(originals, error)) {
+        return;
+    }
+    const std::wstring legacy = util::JoinPath(util::ExeDirectory(), L"smbios_orig.bin");
+    if (util::FileExists(machine) && _wcsicmp(legacy.c_str(), machine.c_str()) != 0) {
+        (VOID)DeleteFileW(legacy.c_str());
+    }
 }
 
 /*
@@ -552,6 +604,10 @@ bool RunTool(const std::wstring& commandLine, DWORD& exitCode, std::wstring& err
 
 std::wstring OriginalsPath()
 {
+    const std::wstring machine = MachineOriginalsPath();
+    if (util::FileExists(machine)) {
+        return machine;
+    }
     return util::JoinPath(util::ExeDirectory(), L"smbios_orig.bin");
 }
 
@@ -622,6 +678,12 @@ bool Apply(const Identity& identity, bool dryRun, Result& result, std::wstring& 
     }
     result.fields = changed + matched;
     result.alreadyProfile = result.fields > 0 && changed == 0;
+
+    if (!dryRun) {
+        /* Originals from an earlier build are sealed for the user and sit in
+           the executable folder; move them where a boot task can read them. */
+        MigrateOriginals();
+    }
 
     Originals originals;
     bool haveOriginals = false;

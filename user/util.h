@@ -107,6 +107,9 @@ uint64_t RandomU64();
 std::string HexEncode(const std::vector<uint8_t>& bytes);
 std::vector<uint8_t> HexDecode(const std::string& hex);
 
+/* Creates C:\ProgramData\HwidSpoof. True when it exists afterwards. */
+bool EnsureProgramDataFolder();
+
 bool WriteAllBytes(const std::wstring& path, const std::vector<uint8_t>& bytes);
 bool ReadAllBytes(const std::wstring& path, std::vector<uint8_t>& bytes);
 
@@ -117,6 +120,14 @@ bool ReadAllBytes(const std::wstring& path, std::vector<uint8_t>& bytes);
  */
 std::vector<uint8_t> ProtectForUser(const std::vector<uint8_t>& plain);
 bool UnprotectForUser(const std::vector<uint8_t>& blob, std::vector<uint8_t>& plain);
+
+/*
+ * Machine-scoped DPAPI. A boot task runs as SYSTEM, and SYSTEM cannot open a
+ * blob sealed for the user who created it; anything a boot task must read has
+ * to be sealed for the machine instead.
+ */
+std::vector<uint8_t> ProtectForMachine(const std::vector<uint8_t>& plain);
+bool UnprotectForMachine(const std::vector<uint8_t>& blob, std::vector<uint8_t>& plain);
 
 class UniqueHandle {
 public:

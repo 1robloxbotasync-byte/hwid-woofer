@@ -727,6 +727,15 @@ bool ReadAllBytes(const std::wstring& path, std::vector<uint8_t>& bytes)
     return file.good();
 }
 
+bool EnsureProgramDataFolder()
+{
+    const wchar_t* folder = L"C:\\ProgramData\\HwidSpoof";
+    if (CreateDirectoryW(folder, nullptr)) {
+        return true;
+    }
+    return GetLastError() == ERROR_ALREADY_EXISTS && FileExists(folder);
+}
+
 std::vector<uint8_t> ProtectForUser(const std::vector<uint8_t>& plain)
 {
     if (plain.empty() || plain.size() > MAXDWORD) {
@@ -752,6 +761,39 @@ bool UnprotectForUser(const std::vector<uint8_t>& blob, std::vector<uint8_t>& pl
     DATA_BLOB input{static_cast<DWORD>(blob.size()), const_cast<BYTE*>(blob.data())};
     DATA_BLOB output{};
     if (!CryptUnprotectData(&input, nullptr, nullptr, nullptr, nullptr, 0, &output)) {
+        return false;
+    }
+    plain.assign(output.pbData, output.pbData + output.cbData);
+    LocalFree(output.pbData);
+    return true;
+}
+
+std::vector<uint8_t> ProtectForMachine(const std::vector<uint8_t>& plain)
+{
+    if (plain.empty() || plain.size() > MAXDWORD) {
+        return {};
+    }
+    DATA_BLOB input{static_cast<DWORD>(plain.size()), const_cast<BYTE*>(plain.data())};
+    DATA_BLOB output{};
+    if (!CryptProtectData(&input, L"hwidspoof identity snapshot", nullptr, nullptr, nullptr,
+                          CRYPTPROTECT_LOCAL_MACHINE, &output)) {
+        return {};
+    }
+    std::vector<uint8_t> blob(output.pbData, output.pbData + output.cbData);
+    LocalFree(output.pbData);
+    return blob;
+}
+
+bool UnprotectForMachine(const std::vector<uint8_t>& blob, std::vector<uint8_t>& plain)
+{
+    plain.clear();
+    if (blob.empty() || blob.size() > MAXDWORD) {
+        return false;
+    }
+    DATA_BLOB input{static_cast<DWORD>(blob.size()), const_cast<BYTE*>(blob.data())};
+    DATA_BLOB output{};
+    if (!CryptUnprotectData(&input, nullptr, nullptr, nullptr, nullptr,
+                            CRYPTPROTECT_LOCAL_MACHINE, &output)) {
         return false;
     }
     plain.assign(output.pbData, output.pbData + output.cbData);

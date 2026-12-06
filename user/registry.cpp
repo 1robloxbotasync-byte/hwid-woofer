@@ -124,15 +124,35 @@ static bool EnumChildKeys(const std::wstring& path, std::vector<std::wstring>& n
  * lift the real serials out of the file.
  */
 constexpr char kBackupMagic[8] = {'H', 'W', 'I', 'D', 'B', 'A', 'K', '1'};
+/* Machine-scoped DPAPI. A temporary identity is reverted by a boot task that
+   runs as SYSTEM, and SYSTEM cannot open a blob sealed for the user who
+   installed it, so those values silently stayed spoofed. */
+constexpr char kBackupMagicMachine[8] = {'H', 'W', 'I', 'D', 'B', 'A', 'K', '2'};
 
-std::vector<uint8_t> ProtectBackup(const std::string& plain)
+std::wstring MachineBackupPath()
+{
+    return L"C:\\ProgramData\\HwidSpoof\\backup.ini";
+}
+
+/* The machine-wide copy is the one the boot task can open. */
+bool EnsureMachineBackupFolder()
+{
+    const wchar_t* folder = L"C:\\ProgramData\\HwidSpoof";
+    if (CreateDirectoryW(folder, nullptr)) {
+        return true;
+    }
+    const DWORD status = GetLastError();
+    return status == ERROR_ALREADY_EXISTS;
+}
+
+std::vector<uint8_t> ProtectBackup(const std::string& plain, DWORD scope)
 {
     DATA_BLOB input{};
     input.pbData = reinterpret_cast<BYTE*>(const_cast<char*>(plain.data()));
     input.cbData = static_cast<DWORD>(plain.size());
     DATA_BLOB output{};
     if (!CryptProtectData(&input, L"hwidspoof registry backup", nullptr, nullptr, nullptr,
-                          CRYPTPROTECT_UI_FORBIDDEN, &output)) {
+                          CRYPTPROTECT_UI_FORBIDDEN | scope, &output)) {
         return {};
     }
     std::vector<uint8_t> blob(output.pbData, output.pbData + output.cbData);
@@ -140,7 +160,7 @@ std::vector<uint8_t> ProtectBackup(const std::string& plain)
     return blob;
 }
 
-bool UnprotectBackup(const std::vector<uint8_t>& blob, std::string& plain)
+bool UnprotectBackup(const std::vector<uint8_t>& blob, DWORD scope, std::string& plain)
 {
     if (blob.empty()) {
         return false;
@@ -150,7 +170,7 @@ bool UnprotectBackup(const std::vector<uint8_t>& blob, std::string& plain)
     input.cbData = static_cast<DWORD>(blob.size());
     DATA_BLOB output{};
     if (!CryptUnprotectData(&input, nullptr, nullptr, nullptr, nullptr,
-                            CRYPTPROTECT_UI_FORBIDDEN, &output)) {
+                            CRYPTPROTECT_UI_FORBIDDEN | scope, &output)) {
         return false;
     }
     plain.assign(reinterpret_cast<const char*>(output.pbData), output.cbData);
@@ -158,10 +178,59 @@ bool UnprotectBackup(const std::vector<uint8_t>& blob, std::string& plain)
     return true;
 }
 
-bool WriteEncryptedBackup(const std::wstring& path, const std::string& plain,
+/*
+ * Decodes any backup generation: plain text, user-scoped DPAPI from an earlier
+ * install, or the machine-scoped form. The scope comes from the magic, and a
+ * fallback try covers a blob handed to the other scope by mistake.
+ */
+bool DecodeBackup(const std::vector<uint8_t>& file, std::string& plain)
+{
+    const size_t header = sizeof(kBackupMagic) + sizeof(uint32_t);
+    const bool machine =
+        file.size() >= header && memcmp(file.data(), kBackupMagicMachine, sizeof(kBackupMagic)) == 0;
+    const bool user =
+        file.size() >= header && memcmp(file.data(), kBackupMagic, sizeof(kBackupMagic)) == 0;
+
+    if (!machine && !user) {
+        if (file.empty()) {
+            return false;
+        }
+        /* Pre-encryption backups were plain text; still restorable. */
+        plain.assign(reinterpret_cast<const char*>(file.data()), file.size());
+        return true;
+    }
+
+    const std::vector<uint8_t> blob(file.begin() + header, file.end());
+    if (machine && UnprotectBackup(blob, CRYPTPROTECT_LOCAL_MACHINE, plain)) {
+        return true;
+    }
+    if (UnprotectBackup(blob, 0, plain)) {
+        return true;
+    }
+    return UnprotectBackup(blob, CRYPTPROTECT_LOCAL_MACHINE, plain);
+}
+
+/*
+ * Writes a backup the SYSTEM boot task can read. The machine-wide path is used
+ * whenever it can be created; only a non-elevated run falls back to the
+ * executable folder, and then the blob is user-scoped because it has to be.
+ */
+bool WriteEncryptedBackup(const std::wstring& preferredPath, const std::string& plain,
                           std::wstring& error)
 {
-    const std::vector<uint8_t> blob = ProtectBackup(plain);
+    std::wstring path = preferredPath;
+    bool machine = false;
+
+    if (EnsureMachineBackupFolder()) {
+        path = MachineBackupPath();
+        machine = true;
+    }
+
+    std::vector<uint8_t> blob = ProtectBackup(plain, machine ? CRYPTPROTECT_LOCAL_MACHINE : 0);
+    if (blob.empty() && machine) {
+        machine = false;
+        blob = ProtectBackup(plain, 0);
+    }
     if (blob.empty()) {
         error = L"Registry backup encryption failed: " + util::FormatWin32Error(GetLastError());
         return false;
@@ -173,7 +242,8 @@ bool WriteEncryptedBackup(const std::wstring& path, const std::string& plain,
         return false;
     }
     const uint32_t length = static_cast<uint32_t>(plain.size());
-    out.write(kBackupMagic, sizeof(kBackupMagic));
+    const char* magic = machine ? kBackupMagicMachine : kBackupMagic;
+    out.write(magic, sizeof(kBackupMagic));
     out.write(reinterpret_cast<const char*>(&length), sizeof(length));
     out.write(reinterpret_cast<const char*>(blob.data()), static_cast<std::streamsize>(blob.size()));
     if (!out.good()) {
@@ -181,6 +251,51 @@ bool WriteEncryptedBackup(const std::wstring& path, const std::string& plain,
         return false;
     }
     return true;
+}
+
+/*
+ * Upgrades a backup written by an earlier build: either it sits in the
+ * executable folder, or it is sealed for the installing user. Both leave the
+ * SYSTEM boot task unable to read the originals, which is why a temporary
+ * identity came back with MachineGuid, ProductId and the rest still spoofed.
+ */
+void MigrateRegistryBackup()
+{
+    const std::wstring local = util::JoinPath(util::ExeDirectory(), L"backup.ini");
+    const std::wstring machine = MachineBackupPath();
+
+    for (const std::wstring& source : {machine, local}) {
+        if (!util::FileExists(source)) {
+            continue;
+        }
+        std::vector<uint8_t> file;
+        if (!util::ReadAllBytes(source, file)) {
+            continue;
+        }
+        std::string plain;
+        if (!DecodeBackup(file, plain) || plain.empty()) {
+            continue;
+        }
+
+        std::wstring error;
+        if (!WriteEncryptedBackup(machine, plain, error)) {
+            util::Logf(util::Level::Warn, L"  backup upgrade failed: %ls", error.c_str());
+            return;
+        }
+
+        std::vector<uint8_t> check;
+        std::string again;
+        if (!util::ReadAllBytes(machine, check) || !DecodeBackup(check, again) ||
+            again != plain) {
+            return;
+        }
+        if (_wcsicmp(source.c_str(), machine.c_str()) != 0) {
+            (VOID)DeleteFileW(source.c_str());
+        }
+        util::Log(util::Level::Info,
+                  L"  registry backup upgraded: machine-scoped, readable at boot");
+        return;
+    }
 }
 
 } // namespace
@@ -320,6 +435,10 @@ std::wstring StringFromData(const std::vector<uint8_t>& data)
 
 std::wstring RegistrySpoofer::BackupPath()
 {
+    const std::wstring machine = MachineBackupPath();
+    if (util::FileExists(machine)) {
+        return machine;
+    }
     return util::JoinPath(util::ExeDirectory(), L"backup.ini");
 }
 
@@ -415,6 +534,9 @@ bool RegistrySpoofer::Apply(const Identity& identity, bool dryRun, std::wstring&
         } else {
             util::Log(util::Level::Info,
                       L"Existing registry backup kept; originals were captured earlier.");
+            if (!dryRun) {
+                MigrateRegistryBackup();
+            }
             captured_ = true;
         }
     }
@@ -665,17 +787,9 @@ bool RegistrySpoofer::Restore(bool dryRun, std::wstring& error)
     }
 
     std::string backupText;
-    if (file.size() >= sizeof(kBackupMagic) + sizeof(uint32_t) &&
-        memcmp(file.data(), kBackupMagic, sizeof(kBackupMagic)) == 0) {
-        const std::vector<uint8_t> blob(
-            file.begin() + sizeof(kBackupMagic) + sizeof(uint32_t), file.end());
-        if (!UnprotectBackup(blob, backupText)) {
-            error = L"Registry backup cannot be decrypted by this account";
-            return false;
-        }
-    } else {
-        /* Pre-encryption backups were plain text; still restorable. */
-        backupText.assign(reinterpret_cast<const char*>(file.data()), file.size());
+    if (!DecodeBackup(file, backupText)) {
+        error = L"Registry backup cannot be decrypted by this account";
+        return false;
     }
 
     std::istringstream in(backupText);
