@@ -728,6 +728,7 @@ std::vector<uint8_t> BuildBootTaskXml(const std::wstring& executable,
     xml += L"  <Principals>\r\n";
     xml += L"    <Principal id=\"Author\">\r\n";
     xml += L"      <UserId>S-1-5-18</UserId>\r\n";
+    xml += L"      <LogonType>ServiceAccount</LogonType>\r\n";
     xml += L"      <RunLevel>HighestAvailable</RunLevel>\r\n";
     xml += L"    </Principal>\r\n";
     xml += L"  </Principals>\r\n";

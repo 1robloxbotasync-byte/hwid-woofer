@@ -139,6 +139,9 @@ typedef struct _HWID_STATUS {
     ULONG BootSectorsPatched;
     ULONG SmbiosOriginBytes;
     LONG SmbiosBuildStatus;
+    /* Last attach result per disk: 0 means attached, anything else is the
+       status IoGetDeviceObjectPointer / object creation returned. */
+    ULONG DiskAttachStatus[4];
 } HWID_STATUS, *PHWID_STATUS;
 
 #endif /* HWID_IOCTL_H */

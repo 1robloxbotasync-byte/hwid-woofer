@@ -118,6 +118,20 @@ static BOOLEAN g_VolumeAttached[HWID_MAX_VOLUMES];
  */
 static KEVENT g_AutoStop;
 static PETHREAD g_AutoThread;
+
+/*
+ * Interface notifications. Polling once a second loses the race with mountmgr:
+ * the boot sector that carries each volume serial is read when the volume
+ * mounts, which can happen between two polls. These fire the moment a disk or
+ * volume interface appears, so the filter is in the stack first.
+ */
+static PVOID g_DiskNotify;
+static PVOID g_VolumeNotify;
+static const GUID HwidDiskInterface =
+    {0x53f56307, 0xb6bf, 0x11d0, {0x94, 0xf2, 0x00, 0xa0, 0xc9, 0x1e, 0xfb, 0x8b}};
+static const GUID HwidVolumeInterface =
+    {0x53f5630d, 0xb6bf, 0x11d0, {0x94, 0xf2, 0x00, 0xa0, 0xc9, 0x1e, 0xfb, 0x8b}};
+static ULONG g_DiskAttachStatus[HWID_MAX_DISKS];
 static volatile LONG g_BootRuns;
 static volatile LONG g_SmbiosReapplies;
 static volatile LONG g_BootSectorsPatched;
@@ -133,6 +147,8 @@ static volatile LONG g_DiskPatched;
 
 static NTSTATUS HwidSpoofBootSector(_In_ struct _HWID_FILTER *Filter, _In_ PIRP Irp);
 static VOID HwidCaptureOriginalSmbios(VOID);
+static VOID HwidAttachAll(VOID);
+static VOID HwidApplyVolumeSerials(VOID);
 static NTSTATUS HwidWriteSmbiosValue(_In_reads_bytes_(Length) PVOID Data, ULONG Length);
 static VOID HwidDropPatchedSmbios(_In_ BOOLEAN RestoreOriginal);
 static NTSTATUS HwidSavePersistedConfig(VOID);
@@ -1406,9 +1422,13 @@ static VOID HwidAttachAll(VOID)
 
     for (ULONG Disk = 0; Disk < HWID_MAX_DISKS; Disk++) {
         if (!g_DiskAttached[Disk]) {
+            NTSTATUS DiskStatus;
+
             (VOID)RtlStringCchPrintfW(NameBuffer, RTL_NUMBER_OF(NameBuffer),
                                       L"\\Device\\Harddisk%lu\\DR0", Disk);
-            if (NT_SUCCESS(HwidAttachFilter(NameBuffer, HwidFilterDisk, Disk, 0, 0))) {
+            DiskStatus = HwidAttachFilter(NameBuffer, HwidFilterDisk, Disk, 0, 0);
+            g_DiskAttachStatus[Disk] = (ULONG)DiskStatus;
+            if (NT_SUCCESS(DiskStatus)) {
                 g_DiskAttached[Disk] = TRUE;
             }
         }
@@ -1619,6 +1639,48 @@ static NTSTATUS HwidSpoofBootSector(_In_ PHWID_FILTER Filter, _In_ PIRP Irp)
     return IoCallDriver(Filter->Lower, Irp);
 }
 
+static NTSTATUS HwidInterfaceNotify(_In_ PVOID NotificationStructure, _In_ PVOID Context)
+{
+    UNREFERENCED_PARAMETER(NotificationStructure);
+    UNREFERENCED_PARAMETER(Context);
+
+    /* A disk or volume just appeared: get into its stack before it mounts. */
+    HwidAttachAll();
+    HwidApplyVolumeSerials();
+    return STATUS_SUCCESS;
+}
+
+static VOID HwidRegisterNotifications(VOID)
+{
+    UNICODE_STRING InterfaceName;
+
+    InterfaceName.Buffer = (PWSTR)&HwidDiskInterface;
+    InterfaceName.Length = sizeof(GUID);
+    InterfaceName.MaximumLength = sizeof(GUID);
+    (VOID)IoRegisterPlugPlayNotification(EventCategoryDeviceInterfaceChange,
+                                         PNPNOTIFY_DEVICE_INTERFACE_INCLUDE_EXISTING_INTERFACES,
+                                         &InterfaceName, g_DriverObject, HwidInterfaceNotify,
+                                         NULL, &g_DiskNotify);
+
+    InterfaceName.Buffer = (PWSTR)&HwidVolumeInterface;
+    (VOID)IoRegisterPlugPlayNotification(EventCategoryDeviceInterfaceChange,
+                                         PNPNOTIFY_DEVICE_INTERFACE_INCLUDE_EXISTING_INTERFACES,
+                                         &InterfaceName, g_DriverObject, HwidInterfaceNotify,
+                                         NULL, &g_VolumeNotify);
+}
+
+static VOID HwidUnregisterNotifications(VOID)
+{
+    if (g_DiskNotify != NULL) {
+        (VOID)IoUnregisterPlugPlayNotification(g_DiskNotify);
+        g_DiskNotify = NULL;
+    }
+    if (g_VolumeNotify != NULL) {
+        (VOID)IoUnregisterPlugPlayNotification(g_VolumeNotify);
+        g_VolumeNotify = NULL;
+    }
+}
+
 static VOID HwidAutoWorker(_In_ PVOID Context)
 {
     LARGE_INTEGER Delay;
@@ -1759,6 +1821,9 @@ static NTSTATUS HwidGetStatus(_Out_ PHWID_STATUS StatusReport)
     StatusReport->SmbiosReapplies = (ULONG)g_SmbiosReapplies;
     StatusReport->BootRuns = (ULONG)g_BootRuns;
     StatusReport->BootSectorsPatched = (ULONG)g_BootSectorsPatched;
+    for (ULONG Index = 0; Index < 4; Index++) {
+        StatusReport->DiskAttachStatus[Index] = g_DiskAttachStatus[Index];
+    }
     StatusReport->SmbiosOriginBytes = g_OriginalSmbiosLength;
     StatusReport->SmbiosBuildStatus = g_SmbiosBuildStatus;
 
@@ -2009,6 +2074,8 @@ static VOID HwidDriverUnload(_In_ PDRIVER_OBJECT DriverObject)
 
     UNREFERENCED_PARAMETER(DriverObject);
 
+    HwidUnregisterNotifications();
+
     /* Stop the self-repair thread before anything it touches goes away. */
     KeSetEvent(&g_AutoStop, IO_NO_INCREMENT, FALSE);
     if (g_AutoThread != NULL) {
@@ -2136,6 +2203,8 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING Regi
      * entry point runs. Failing to start it leaves the driver fully usable for
      * the session, so the error is not fatal.
      */
+    HwidRegisterNotifications();
+
     KeInitializeEvent(&g_AutoStop, NotificationEvent, FALSE);
     {
         HANDLE ThreadHandle = NULL;
