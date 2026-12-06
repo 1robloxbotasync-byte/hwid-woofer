@@ -43,6 +43,12 @@ public:
     // doing it here makes the change visible without waiting for a reboot.
     static bool ApplyHardwareBios(const Identity& identity, bool dryRun);
 
+    // Mirrors identity into HKLM\SYSTEM\HardwareConfig, the kernel's own copy
+    // of the SMBIOS strings keyed by a GUID. The keys are rebuilt rather than
+    // overwritten, and the driver repeats it at boot the same way it does the
+    // HARDWARE hive, because both are regenerated from firmware.
+    static bool ApplyHardwareConfig(const Identity& identity, bool dryRun);
+
     // Rewrites the monitor serial inside every cached EDID blob.
     static bool ApplyDisplayEdid(const Identity& identity, bool dryRun);
 

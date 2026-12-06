@@ -3,7 +3,9 @@
 #include "util.h"
 
 #include <dpapi.h>
+#include <algorithm>
 #include <cstdio>
+#include <cwctype>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -623,6 +625,9 @@ bool RegistrySpoofer::Apply(const Identity& identity, bool dryRun, std::wstring&
     util::Log(util::Level::Info, L"  compatibility: HARDWARE\\DESCRIPTION\\System\\BIOS");
     ApplyHardwareBios(identity, dryRun);
 
+    util::Log(util::Level::Info, L"  compatibility: SYSTEM\\HardwareConfig");
+    ApplyHardwareConfig(identity, dryRun);
+
     util::Log(util::Level::Info, L"  monitors: EDID serials");
     ApplyDisplayEdid(identity, dryRun);
 
@@ -701,6 +706,395 @@ bool RegistrySpoofer::ApplyHardwareBios(const Identity& identity, bool dryRun)
         }
     }
 
+    return true;
+}
+
+/*
+ * HKLM\SYSTEM\HardwareConfig is the kernel's own copy of the SMBIOS strings:
+ * every value from firmware, a GUID key name derived from that identity, and a
+ * ComputerIds map holding the same text under a GUID hashed out of it. Anything
+ * that fingerprints a machine through SetupAPI or WMI can reach it, and the
+ * keys carry a deny ACE that fails even a permission read for an elevated
+ * administrator - which is why writing through them needs SeRestorePrivilege
+ * and REG_OPTION_BACKUP_RESTORE rather than a normal open.
+ */
+static bool EnablePrivilege(LPCWSTR name)
+{
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &token)) {
+        return false;
+    }
+    bool enabled = false;
+    LUID luid{};
+    if (LookupPrivilegeValueW(nullptr, name, &luid)) {
+        TOKEN_PRIVILEGES privileges{};
+        privileges.PrivilegeCount = 1;
+        privileges.Privileges[0].Luid = luid;
+        privileges.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+        SetLastError(ERROR_SUCCESS);
+        if (AdjustTokenPrivileges(token, FALSE, &privileges, sizeof(privileges), nullptr,
+                                  nullptr) &&
+            GetLastError() == ERROR_SUCCESS) {
+            enabled = true;
+        }
+    }
+    CloseHandle(token);
+    return enabled;
+}
+
+/* REG_OPTION_BACKUP_RESTORE ignores samDesired and the key's ACLs. */
+static HKEY OpenIgnoringAcl(const std::wstring& subkey)
+{
+    HKEY key = nullptr;
+    const LSTATUS status = RegCreateKeyExW(HKEY_LOCAL_MACHINE, subkey.c_str(), 0, nullptr,
+                                           REG_OPTION_BACKUP_RESTORE, KEY_ALL_ACCESS, nullptr,
+                                           &key, nullptr);
+    return status == ERROR_SUCCESS ? key : nullptr;
+}
+
+struct KeyValue {
+    std::wstring name;
+    DWORD type = 0;
+    std::vector<uint8_t> data;
+};
+
+static bool ReadKeyValues(HKEY key, std::vector<KeyValue>& values)
+{
+    values.clear();
+    for (DWORD index = 0;; index++) {
+        wchar_t name[512]{};
+        DWORD nameLength = static_cast<DWORD>(std::size(name));
+        DWORD type = 0;
+        DWORD size = 0;
+        LSTATUS status = RegEnumValueW(key, index, name, &nameLength, nullptr, &type, nullptr,
+                                       &size);
+        if (status == ERROR_NO_MORE_ITEMS) {
+            return true;
+        }
+        if (status != ERROR_SUCCESS) {
+            return false;
+        }
+        KeyValue value;
+        value.name.assign(name, nameLength);
+        value.type = type;
+        value.data.resize(size);
+        if (size != 0) {
+            status = RegQueryValueExW(key, name, nullptr, &type, value.data.data(), &size);
+            if (status != ERROR_SUCCESS) {
+                return false;
+            }
+            value.data.resize(size);
+        }
+        values.push_back(std::move(value));
+    }
+}
+
+static bool WriteKeyValue(HKEY key, const std::wstring& name, DWORD type,
+                          const std::vector<uint8_t>& data)
+{
+    return RegSetValueExW(key, name.c_str(), 0, type, data.empty() ? nullptr : data.data(),
+                          static_cast<DWORD>(data.size())) == ERROR_SUCCESS;
+}
+
+/*
+ * ComputerIds keys its strings by a GUID hashed out of the string itself, so
+ * replacing the text has to produce a matching name or the map contradicts
+ * itself. FNV-1a over UTF-16 widened to 128 bits, stamped as a v4 GUID.
+ */
+static std::wstring GuidFromString(const std::wstring& text)
+{
+    uint64_t high = 0xCBF29CE484222325ull;
+    uint64_t low = 0x9E3779B97F4A7C15ull;
+    for (const wchar_t ch : text) {
+        high = (high ^ static_cast<uint32_t>(ch)) * 0x100000001B3ull;
+        low = (low + static_cast<uint32_t>(ch)) * 0xFF51AFD7ED558CCDull;
+        low ^= low >> 29;
+    }
+    high ^= high >> 33;
+    high *= 0xFF51AFD7ED558CCDull;
+    high ^= high >> 33;
+    low ^= low >> 31;
+    low *= 0xC4CEB9FE1A85EC53ull;
+    low ^= low >> 31;
+
+    uint8_t bytes[16];
+    for (int index = 0; index < 8; index++) {
+        bytes[index] = static_cast<uint8_t>(high >> (8 * index));
+        bytes[8 + index] = static_cast<uint8_t>(low >> (8 * index));
+    }
+    bytes[7] = static_cast<uint8_t>((bytes[7] & 0x0F) | 0x40);
+    bytes[8] = static_cast<uint8_t>((bytes[8] & 0x3F) | 0x80);
+
+    const uint32_t d1 = (static_cast<uint32_t>(bytes[0]) << 24) |
+                        (static_cast<uint32_t>(bytes[1]) << 16) |
+                        (static_cast<uint32_t>(bytes[2]) << 8) | bytes[3];
+    const uint32_t d2 = (static_cast<uint32_t>(bytes[4]) << 8) | bytes[5];
+    const uint32_t d3 = (static_cast<uint32_t>(bytes[6]) << 8) | bytes[7];
+
+    wchar_t out[48]{};
+    swprintf_s(out, L"{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}", d1, d2, d3,
+               bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14],
+               bytes[15]);
+    return out;
+}
+
+static std::wstring UpperAscii(std::string text)
+{
+    for (char& ch : text) {
+        if (ch >= 'a' && ch <= 'z') {
+            ch = static_cast<char>(ch - 'a' + 'A');
+        }
+    }
+    return util::ToWide(text);
+}
+
+/*
+ * The composite strings under ComputerIds are the identity tokens joined with
+ * '&'. Rather than guess the combination rules, the tokens that actually
+ * appear are the ones the key itself stores, so each one is swapped for its
+ * profile counterpart - longest first, so a short token cannot eat part of a
+ * longer one.
+ */
+static std::wstring RewriteComposite(const std::wstring& value,
+                                    const std::vector<std::pair<std::wstring, std::wstring>>& map)
+{
+    std::wstring out = value;
+    for (const auto& entry : map) {
+        if (entry.first.empty() || entry.first == entry.second) {
+            continue;
+        }
+        size_t at = 0;
+        while ((at = out.find(entry.first, at)) != std::wstring::npos) {
+            out.replace(at, entry.first.size(), entry.second);
+            at += entry.second.size();
+        }
+    }
+    return out;
+}
+
+bool RegistrySpoofer::ApplyHardwareConfig(const Identity& identity, bool dryRun)
+{
+    const std::wstring root = L"SYSTEM\\HardwareConfig";
+
+    if (!EnablePrivilege(SE_RESTORE_NAME) || !EnablePrivilege(SE_BACKUP_NAME)) {
+        util::Log(util::Level::Warn,
+                  L"  SeRestorePrivilege is unavailable; HardwareConfig is left untouched");
+        return false;
+    }
+
+    HKEY rootKey = OpenIgnoringAcl(root);
+    if (rootKey == nullptr) {
+        util::Logf(util::Level::Warn, L"  cannot open %ls", root.c_str());
+        return false;
+    }
+
+    std::vector<std::wstring> children;
+    for (DWORD index = 0;; index++) {
+        wchar_t name[256]{};
+        DWORD length = static_cast<DWORD>(std::size(name));
+        const LSTATUS status = RegEnumKeyExW(rootKey, index, name, &length, nullptr, nullptr,
+                                             nullptr, nullptr);
+        if (status == ERROR_NO_MORE_ITEMS) {
+            break;
+        }
+        if (status != ERROR_SUCCESS) {
+            RegCloseKey(rootKey);
+            return false;
+        }
+        children.emplace_back(name, length);
+    }
+    RegCloseKey(rootKey);
+
+    if (children.empty()) {
+        util::Log(util::Level::Info, L"  no HardwareConfig entries to rewrite");
+        return true;
+    }
+
+    const std::wstring profileName = L"{" + UpperAscii(identity.systemUuid) + L"}";
+
+    const std::vector<std::pair<const wchar_t*, std::wstring>> overrides = {
+        {L"SystemManufacturer", util::ToWide(identity.systemManufacturer)},
+        {L"SystemProductName", util::ToWide(identity.systemProductName)},
+        {L"SystemVersion", util::ToWide(identity.systemVersion)},
+        {L"SystemFamily", util::ToWide(identity.systemFamily)},
+        {L"SystemSKU", util::ToWide(identity.systemSku)},
+        {L"BaseBoardManufacturer", util::ToWide(identity.baseboardManufacturer)},
+        {L"BaseBoardProduct", util::ToWide(identity.baseboardProduct)},
+        {L"BIOSVendor", util::ToWide(identity.biosVendor)},
+        {L"BIOSVersion", util::ToWide(identity.biosVersion)},
+        {L"BIOSReleaseDate", util::ToWide(identity.biosReleaseDate)},
+    };
+
+    size_t rewritten = 0;
+    bool sawProfile = false;
+
+    for (const std::wstring& child : children) {
+        const std::wstring source = root + L"\\" + child;
+        HKEY sourceKey = OpenIgnoringAcl(source);
+        if (sourceKey == nullptr) {
+            continue;
+        }
+
+        std::vector<KeyValue> values;
+        if (!ReadKeyValues(sourceKey, values)) {
+            RegCloseKey(sourceKey);
+            continue;
+        }
+
+        /* Swap each identity value for its profile counterpart, then rehash
+           the composites with the pairs that actually appeared. */
+        std::vector<std::pair<std::wstring, std::wstring>> mapping;
+        for (const auto& entry : overrides) {
+            const auto found = std::find_if(values.begin(), values.end(),
+                                            [&](const KeyValue& value) {
+                                                return value.name == entry.first;
+                                            });
+            if (found == values.end() || entry.second.empty()) {
+                continue;
+            }
+            const std::wstring live = StringFromData(found->data);
+            if (!live.empty()) {
+                mapping.emplace_back(live, entry.second);
+            }
+        }
+        std::stable_sort(mapping.begin(), mapping.end(),
+                         [](const std::pair<std::wstring, std::wstring>& left,
+                            const std::pair<std::wstring, std::wstring>& right) {
+                             return left.first.size() > right.first.size();
+                         });
+
+        /* Current keeps its name: Windows addresses it by name, not by the
+           identity GUID, so renaming it would break the reference. */
+        const bool isGuidKey = child.size() > 2 && child.front() == L'{' && child.back() == L'}';
+        std::wstring targetName = child;
+        if (isGuidKey && child != profileName) {
+            /*
+             * The key the machine is currently using takes the profile's UUID.
+             * Any older configuration keeps a distinct name, hashed from its
+             * own so the two never collide, but its strings are rewritten
+             * too: they point at the same board.
+             */
+            const std::wstring current = ReadStringValue(root, L"LastConfig");
+            targetName = util::SameId(current, child) ? profileName
+                                                      : GuidFromString(child + profileName);
+        } else if (isGuidKey) {
+            sawProfile = true;
+        }
+        const std::wstring target = root + L"\\" + targetName;
+
+        if (dryRun) {
+            util::Logf(util::Level::Info, L"  dry-run: would rebuild HardwareConfig\\%ls", child.c_str());
+            RegCloseKey(sourceKey);
+            continue;
+        }
+
+        HKEY targetKey = OpenIgnoringAcl(target);
+        if (targetKey == nullptr) {
+            RegCloseKey(sourceKey);
+            continue;
+        }
+
+        for (const auto& entry : overrides) {
+            if (entry.second.empty()) {
+                continue;
+            }
+            std::vector<uint8_t> data = MakeStringData(entry.second);
+            if (!WriteKeyValue(targetKey, entry.first, REG_SZ, data)) {
+                util::Logf(util::Level::Warn, L"  HardwareConfig\\%ls\\%ls not written", child.c_str(),
+                           entry.first);
+            }
+        }
+
+        /* SystemBiosVersion carries the vendor string plus a fixed AMI tag in
+           this firmware's own format; the version and vendor inside it change
+           with the profile even when the tag does not. */
+        {
+            const std::wstring version = util::ToWide(identity.biosVersion);
+            const std::wstring vendor = util::ToWide(identity.biosVendor);
+            if (!version.empty()) {
+                std::wstring tag = vendor;
+                for (wchar_t& ch : tag) {
+                    ch = static_cast<wchar_t>(towupper(ch));
+                }
+                if (tag.size() > 6) {
+                    tag.resize(6);
+                }
+                const std::wstring composite =
+                    tag + L" - 1072009 " + version + L" " + vendor + L" - 50011";
+                WriteKeyValue(targetKey, L"SystemBiosVersion", REG_SZ, MakeStringData(composite));
+            }
+        }
+
+        /* Rebuild the two identity maps under the target key. */
+        for (const wchar_t* mapName : {L"ComputerIds", L"ProductIds"}) {
+            const std::wstring sourceMap = source + L"\\" + mapName;
+            HKEY mapKey = OpenIgnoringAcl(sourceMap);
+            if (mapKey == nullptr) {
+                continue;
+            }
+            std::vector<KeyValue> mapValues;
+            const bool read = ReadKeyValues(mapKey, mapValues);
+            RegCloseKey(mapKey);
+            if (!read) {
+                continue;
+            }
+
+            RegDeleteTreeW(targetKey, mapName);
+            HKEY targetMap = nullptr;
+            if (RegCreateKeyExW(targetKey, mapName, 0, nullptr, REG_OPTION_NON_VOLATILE,
+                                KEY_ALL_ACCESS, nullptr, &targetMap, nullptr) != ERROR_SUCCESS) {
+                continue;
+            }
+
+            for (const KeyValue& entry : mapValues) {
+                std::wstring name = entry.name;
+                std::wstring data = entry.data.empty() ? std::wstring() : StringFromData(entry.data);
+                std::wstring suffix;
+                if (name.size() > 7 && name.compare(name.size() - 7, 7, L"_amd64") == 0) {
+                    suffix = L"_amd64";
+                    name.resize(name.size() - 7);
+                }
+                if (wcscmp(mapName, L"ComputerIds") == 0) {
+                    data = RewriteComposite(data, mapping);
+                    name = GuidFromString(data);
+                } else {
+                    name = GuidFromString(RewriteComposite(name, mapping));
+                }
+                WriteKeyValue(targetMap, name + suffix, entry.type,
+                              data.empty() ? std::vector<uint8_t>() : MakeStringData(data));
+            }
+            RegCloseKey(targetMap);
+        }
+
+        RegCloseKey(targetKey);
+        RegCloseKey(sourceKey);
+
+        if (targetName != child) {
+            if (RegDeleteTreeW(HKEY_LOCAL_MACHINE, source.c_str()) != ERROR_SUCCESS) {
+                util::Logf(util::Level::Warn, L"  HardwareConfig\\%ls could not be removed", child.c_str());
+            } else {
+                util::Logf(util::Level::Ok, L"  HardwareConfig\\%ls -> %ls", child.c_str(),
+                           targetName.c_str());
+            }
+        } else {
+            util::Logf(util::Level::Ok, L"  HardwareConfig\\%ls rewritten", child.c_str());
+        }
+        rewritten++;
+    }
+
+    if (rewritten != 0) {
+        HKEY handle = OpenIgnoringAcl(root);
+        if (handle != nullptr) {
+            std::vector<uint8_t> data = MakeStringData(profileName);
+            WriteKeyValue(handle, L"LastConfig", REG_SZ, data);
+            RegCloseKey(handle);
+        }
+    }
+
+    if (util::Verbose()) {
+        util::Logf(util::Level::Info, L"  hardwareconfig: %zu entries, profile key %ls", rewritten,
+                   sawProfile ? L"present" : L"created");
+    }
     return true;
 }
 
@@ -952,6 +1346,21 @@ bool RegistrySpoofer::Verify(const Identity& identity,
           util::ToWide(identity.baseboardProduct));
     check(L"BIOS BIOSVersion", ReadStringValue(biosKey, L"BIOSVersion"),
           util::ToWide(identity.biosVersion));
+
+    /* HardwareConfig is the kernel's own copy of the same strings. It is
+       rewritten in place under a key named for the system UUID, so both the
+       values and the key name are readable fingerprints. */
+    const std::wstring configKey = L"SYSTEM\\HardwareConfig\\Current";
+    check(L"HardwareConfig manufacturer", ReadStringValue(configKey, L"SystemManufacturer"),
+          util::ToWide(identity.systemManufacturer));
+    check(L"HardwareConfig product", ReadStringValue(configKey, L"SystemProductName"),
+          util::ToWide(identity.systemProductName));
+    check(L"HardwareConfig baseboard", ReadStringValue(configKey, L"BaseBoardProduct"),
+          util::ToWide(identity.baseboardProduct));
+    check(L"HardwareConfig BIOSVendor", ReadStringValue(configKey, L"BIOSVendor"),
+          util::ToWide(identity.biosVendor));
+    check(L"HardwareConfig LastConfig", ReadStringValue(L"SYSTEM\\HardwareConfig", L"LastConfig"),
+          L"{" + UpperAscii(identity.systemUuid) + L"}");
 
     /* Monitor EDID serial, same enumeration order as ApplyDisplayEdid. */
     const std::wstring edidRoot = L"SYSTEM\\CurrentControlSet\\Enum\\DISPLAY";
