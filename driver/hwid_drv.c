@@ -2317,6 +2317,74 @@ static NTSTATUS HwidSetSmbiosOrigin(_In_reads_bytes_(Length) const UCHAR *Table,
     return STATUS_SUCCESS;
 }
 
+/*
+ * The originals are the real firmware table. Persisting them is what lets the
+ * boot-time pattern search work: without them the driver only has its own
+ * spoofed table to look for, which of course is not in firmware memory.
+ */
+static NTSTATUS HwidSaveSmbiosOriginals(VOID)
+{
+    HANDLE Key = NULL;
+    UNICODE_STRING ValueName;
+    NTSTATUS Status;
+
+    if (!g_Persisted) {
+        return STATUS_SUCCESS;
+    }
+    Status = HwidOpenParameters(&Key, KEY_SET_VALUE, TRUE);
+    if (!NT_SUCCESS(Status)) {
+        return Status;
+    }
+    ExAcquireResourceSharedLite(&g_SmbiosLock, TRUE);
+    if (g_OriginalSmbios != NULL && g_OriginalSmbiosLength >= 16) {
+        RtlInitUnicodeString(&ValueName, L"Originals");
+        Status = ZwSetValueKey(Key, &ValueName, 0, REG_BINARY, g_OriginalSmbios,
+                               g_OriginalSmbiosLength);
+    }
+    ExReleaseResourceLite(&g_SmbiosLock);
+    ZwClose(Key);
+    return Status;
+}
+
+static VOID HwidLoadSmbiosOriginals(VOID)
+{
+    HANDLE Key = NULL;
+    UNICODE_STRING ValueName;
+    PKEY_VALUE_PARTIAL_INFORMATION Info;
+    ULONG InfoSize = FIELD_OFFSET(KEY_VALUE_PARTIAL_INFORMATION, Data) + HWID_SMBIOS_MAX;
+    ULONG ResultLength = 0;
+    NTSTATUS Status;
+
+    Status = HwidOpenParameters(&Key, KEY_READ, FALSE);
+    if (!NT_SUCCESS(Status)) {
+        return;
+    }
+    Info = ExAllocatePool2(POOL_FLAG_PAGED, InfoSize, HWID_TAG);
+    if (Info == NULL) {
+        ZwClose(Key);
+        return;
+    }
+    RtlInitUnicodeString(&ValueName, L"Originals");
+    Status = ZwQueryValueKey(Key, &ValueName, KeyValuePartialInformation, Info, InfoSize,
+                             &ResultLength);
+    if (NT_SUCCESS(Status) && Info->Type == REG_BINARY && Info->DataLength >= 64 &&
+        Info->DataLength <= HWID_SMBIOS_MAX) {
+        PUCHAR Copy = ExAllocatePool2(POOL_FLAG_NON_PAGED, Info->DataLength, HWID_TAG);
+        if (Copy != NULL) {
+            RtlCopyMemory(Copy, Info->Data, Info->DataLength);
+            ExAcquireResourceExclusiveLite(&g_SmbiosLock, TRUE);
+            if (g_OriginalSmbios != NULL) {
+                ExFreePoolWithTag(g_OriginalSmbios, HWID_TAG);
+            }
+            g_OriginalSmbios = Copy;
+            g_OriginalSmbiosLength = Info->DataLength;
+            ExReleaseResourceLite(&g_SmbiosLock);
+        }
+    }
+    ExFreePoolWithTag(Info, HWID_TAG);
+    ZwClose(Key);
+}
+
 static NTSTATUS HwidSaveServedSmbios(VOID)
 {
     HANDLE Key = NULL;
@@ -2425,17 +2493,44 @@ static NTSTATUS HwidPatchPhysicalSmbios(VOID)
      * bytes, which is how the first attempt at this matched garbage and read a
      * 3 MB table out of a 64K region.
      */
-    Physical.QuadPart = 0xF0000;
-    LowMemory = (PUCHAR)MmMapIoSpace(Physical, 0x10000, MmNonCached);
+    Physical.QuadPart = 0xC0000;
+    LowMemory = (PUCHAR)MmMapIoSpace(Physical, 0x40000, MmNonCached);
     if (LowMemory == NULL) {
         ExFreePoolWithTag(Served, HWID_TAG);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    /* SMBIOS 3.0 entry point first, legacy 2.1 entry point second. Both are
-       checksum-verified: a loose match in this area is easy and produces a
-       table address pointing at nothing. */
-    for (ULONG Offset = 0; Offset + 0x20 <= 0x10000; Offset += 16) {
+    /*
+     * Direct match first. The real table is already in hand - user mode
+     * captured it and sent it as the originals - so its first bytes are a
+     * pattern to find in the BIOS area. No entry point parsing, no address
+     * arithmetic, nothing to misread: either the bytes are there or they are
+     * not.
+     */
+    if (g_OriginalSmbios != NULL && g_OriginalSmbiosLength >= 32 &&
+        ServedLength >= 32) {
+        const ULONG Pattern = 32;
+        for (ULONG Offset = 0; Offset + Pattern <= 0x40000; Offset += 16) {
+            if (!RtlEqualMemory(LowMemory + Offset, g_OriginalSmbios, Pattern)) {
+                continue;
+            }
+            if (Offset + ServedLength <= 0x40000) {
+                RtlCopyMemory(LowMemory + Offset, Served, ServedLength);
+                g_PhysAnchorOffset = (LONG)(0xC0000 + Offset);
+                g_PhysTableLength = (LONG)ServedLength;
+                g_PhysFirstBytes = 0;
+                MmUnmapIoSpace(LowMemory, 0x40000);
+                ExFreePoolWithTag(Served, HWID_TAG);
+                (VOID)InterlockedIncrement(&g_PhysSmbiosPatched);
+                return STATUS_SUCCESS;
+            }
+        }
+    }
+
+    /* Fallback: SMBIOS 3.0 entry point first, legacy 2.1 entry point second.
+       Both are checksum-verified: a loose match in this area is easy and
+       produces a table address pointing at nothing. */
+    for (ULONG Offset = 0x30000; Offset + 0x20 <= 0x40000; Offset += 16) {
         if (!RtlEqualMemory(LowMemory + Offset, "_SM3_", 5)) {
             continue;
         }
@@ -2456,7 +2551,7 @@ static NTSTATUS HwidPatchPhysicalSmbios(VOID)
         break;
     }
     if (Anchor == NULL) {
-        for (ULONG Offset = 0; Offset + 0x20 <= 0x10000; Offset += 16) {
+        for (ULONG Offset = 0x30000; Offset + 0x20 <= 0x40000; Offset += 16) {
             if (!RtlEqualMemory(LowMemory + Offset, "_SM_", 4)) {
                 continue;
             }
@@ -2484,7 +2579,7 @@ static NTSTATUS HwidPatchPhysicalSmbios(VOID)
             break;
         }
     }
-    MmUnmapIoSpace(LowMemory, 0x10000);
+    MmUnmapIoSpace(LowMemory, 0x40000);
 
     g_PhysTableLength = (LONG)TableLength;
     g_PhysTableAddressLow = (LONG)(ULONG)(TableAddress & 0xFFFFFFFFULL);
@@ -2496,7 +2591,7 @@ static NTSTATUS HwidPatchPhysicalSmbios(VOID)
         return STATUS_INVALID_PARAMETER;
     }
     /* Anchor is a pointer; record where it sat before the mapping goes away. */
-    g_PhysAnchorOffset = (LONG)(ULONG)((ULONG_PTR)Anchor & 0xFFFF);
+    g_PhysAnchorOffset = (LONG)(ULONG)((ULONG_PTR)Anchor & 0x3FFFF);
 
     MappedLength = (SIZE_T)ROUND_TO_PAGES(TableLength);
     Physical.QuadPart = (LONGLONG)TableAddress;
@@ -2547,6 +2642,7 @@ static NTSTATUS HwidSetSmbiosTable(_In_reads_bytes_(Length) const UCHAR *Table, 
         ExFreePoolWithTag(Old, HWID_TAG);
     }
     (VOID)HwidSaveServedSmbios();
+    (VOID)HwidSaveSmbiosOriginals();
     return STATUS_SUCCESS;
 }
 
@@ -2693,6 +2789,7 @@ static NTSTATUS HwidSetConfig(_In_reads_bytes_(InputLength) const HWID_CONFIG *N
         (VOID)HwidSavePersistedConfig();
         /* g_Persisted is only set by that save, so the table follows it. */
         (VOID)HwidSaveServedSmbios();
+        (VOID)HwidSaveSmbiosOriginals();
     } else {
         /* A non-perma apply cancels any earlier stored identity. */
         HwidDeletePersistedConfig();
@@ -3038,6 +3135,7 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING Regi
         if (Boot != NULL) {
             if (NT_SUCCESS(HwidLoadPersistedConfig())) {
                 HwidLoadServedSmbios();
+                HwidLoadSmbiosOriginals();
                 HwidCopyConfigOut(Boot);
                 if ((Boot->Flags & HWID_CFG_SMBIOS) != 0) {
                     /*
