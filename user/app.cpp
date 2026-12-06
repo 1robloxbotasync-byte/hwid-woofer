@@ -481,23 +481,47 @@ int DoStatus(const Options& options)
     }
 
     /*
-     * The one line that answers "can I test a ban from here". A protected
-     * title needs two separate things and both are independent of whether the
-     * spoofer works: test signing off, and an image Microsoft signed. Only
-     * then does the driver load while anti-cheat is willing to run, which is
-     * the only state where the identity a game sees is the profile.
+     * The free path: a signed vulnerable driver clears the signature check for
+     * one boot. Loaded before the badge below, because a driver that is
+     * already running on this path is proof the check is clear - and the badge
+     * has to report that instead of predicting a refusal that did not happen.
+     */
+    const byovd::Config byovdState = byovd::Load(util::ExeDirectory());
+
+    /*
+     * The one line that answers "can I test a ban from here". A protected title
+     * needs test signing off and a driver the kernel accepted. Two ways there:
+     * an image Microsoft signed, or a cleared signature check for this boot,
+     * which is what a live driver under BYOVD means. test signing off plus a
+     * running service is the state where the identity a game sees is the
+     * profile.
      */
     const bool attested = gate.signer.find(L"Microsoft") != std::wstring::npos ||
                           gate.authority.find(L"Microsoft") != std::wstring::npos;
     if (gate.testSigning) {
         util::Log(util::Level::Warn,
                   L"  game ready         no - test signing is on, kernel anti-cheat will not run");
+    } else if (gate.serviceRunning && (attested || byovdState.found)) {
+        util::Log(util::Level::Ok,
+                  L"  game ready         yes - driver live, test signing off");
+        if (!attested) {
+            util::Log(util::Level::Info,
+                      L"                     signature check cleared for this boot by byovd");
+            util::Log(util::Level::Info,
+                      L"                     a kernel anti-cheat can see the loader and the patch");
+        }
     } else if (!attested) {
         util::Logf(util::Level::Warn,
                    L"  game ready         no - image is %ls, Windows will not load it here",
                    gate.signer.empty() ? L"unsigned" : gate.signer.c_str());
-        util::Log(util::Level::Info,
-                  L"                     attestation signing is the route: build.ps1 -Package");
+        if (byovdState.found) {
+            util::Log(util::Level::Info,
+                      L"                     byovd is configured: --reapply --byovd clears the check"
+                      L" for this boot");
+        } else {
+            util::Log(util::Level::Info,
+                      L"                     attestation signing is the route: build.ps1 -Package");
+        }
     } else if (!gate.canStart) {
         util::Logf(util::Level::Warn, L"  game ready         no - %ls", gate.blocker.c_str());
     } else {
@@ -505,12 +529,6 @@ int DoStatus(const Options& options)
                   L"  game ready         yes - attested image, test signing off");
     }
 
-    /*
-     * The free path: a signed vulnerable driver clears the signature check for
-     * one boot. Reported whether or not it is configured, because "not set up"
-     * and "set up and failing" are different problems.
-     */
-    const byovd::Config byovdState = byovd::Load(util::ExeDirectory());
     if (byovdState.found) {
         util::Logf(util::Level::Info, L"  byovd              ready: %ls, provider %ls",
                    byovdState.kdu.c_str(), byovdState.provider.c_str());
@@ -577,7 +595,18 @@ int DoStatus(const Options& options)
     util::Logf(util::Level::Info, L"  volume filters     %lu", status.VolumeFilters);
     util::Logf(util::Level::Info, L"  smbios active      %lu", status.SmbiosActive);
     util::Logf(util::Level::Info, L"  smbios bytes       %lu", status.SmbiosBytes);
-    util::Logf(util::Level::Info, L"  smbios fields      %lu", status.SmbiosFieldsPatched);
+    /*
+     * Fields counts the rewrites the driver did itself. The normal path hands
+     * it a finished table built in user mode, so zero here does not mean the
+     * table is untouched - the byte count above is the real evidence.
+     */
+    if (status.SmbiosFieldsPatched > 0) {
+        util::Logf(util::Level::Info, L"  smbios fields      %lu rewritten in kernel",
+                   status.SmbiosFieldsPatched);
+    } else {
+        util::Log(util::Level::Info,
+                  L"  smbios fields      0 - the whole table was published from user mode");
+    }
     util::Logf(util::Level::Info, L"  persisted config   %lu", status.Persisted);
     util::Logf(util::Level::Info,
                L"  volume skip        status %lu, small buffer %lu, irql %lu",
@@ -835,18 +864,37 @@ int DoSpoof(const Options& options)
     bool driverStaged = false;
     const HWID_CONFIG config = BuildConfig(identity, options);
 
+    /*
+     * The free driver-load path arms itself. A bundled byovd folder next to a
+     * gate that refuses the image is exactly the case it exists for, so a user
+     * clicking PERMANENT never has to know the flag exists. An explicit --byovd
+     * still forces it on a gate that looks fine, which is what the one-shot
+     * smoke test wants.
+     */
+    bool armByovd = options.byovd;
+
     if (!options.noDriver) {
         const KernelGate gate = InspectKernel(options.driverPath);
+        if (!gate.canStart && !armByovd && !options.dryRun) {
+            const byovd::Config probe = byovd::Load(util::ExeDirectory());
+            if (probe.found) {
+                armByovd = true;
+                util::Log(util::Level::Info,
+                          L"  byovd is bundled here; it will clear the signature check");
+            }
+        }
+
         /*
          * An AUTO_START service is loaded by the kernel before any task can
          * run, so on the BYOVD path it would be refused at that point and
          * marked failed. The boot task starts it instead, after it has cleared
          * the signature check, which is why this stays DEMAND_START there.
          */
-        const DWORD startType = (options.perma && !options.byovd) ? SERVICE_AUTO_START
-                                                                 : SERVICE_DEMAND_START;
-        util::Log(util::Level::Step,
-                  options.perma ? L"Driver (AUTO_START, perma)" : L"Driver (demand start)");
+        const DWORD startType = (options.perma && !armByovd) ? SERVICE_AUTO_START
+                                                             : SERVICE_DEMAND_START;
+        util::Log(util::Level::Step, startType == SERVICE_AUTO_START
+                                         ? L"Driver (AUTO_START, perma)"
+                                         : L"Driver (demand start)");
         util::Logf(util::Level::Info, L"  platform: Secure Boot %ls, test signing %ls, image %ls",
                    OnOff(gate.secureBoot).c_str(), OnOff(gate.testSigning).c_str(),
                    gate.signer.empty() ? L"unsigned" : gate.signer.c_str());
@@ -856,7 +904,7 @@ int DoSpoof(const Options& options)
                       L"  boot configuration is left alone; a refused load is rolled back");
         }
 
-        if (options.byovd && !gate.canStart && !options.dryRun) {
+        if (armByovd && !gate.canStart && !options.dryRun) {
             util::Log(util::Level::Step, L"  Driver signature enforcement");
             const byovd::Config byovdConfig = byovd::Load(util::ExeDirectory());
             std::wstring byovdError;
@@ -1019,8 +1067,8 @@ int DoSpoof(const Options& options)
                       L"  dry-run: would register a SYSTEM ONSTART task for --reapply");
         } else if (!smbios::InstallBootTask(
                        util::ExePath(),
-                       options.byovd ? L"--reapply --byovd --no-network --no-task"
-                                     : L"--reapply --no-driver --no-network --no-task",
+                       armByovd ? L"--reapply --byovd --no-network --no-task"
+                                : L"--reapply --no-driver --no-network --no-task",
                        error)) {
             util::Logf(util::Level::Error, L"  %ls", error.c_str());
             failures.push_back(L"boot task");
@@ -1179,6 +1227,21 @@ KernelGate InspectKernel(const std::wstring& driverPath)
     gate.hvci = util::MemoryIntegrityEnabled();
     gate.serviceRunning = DriverClient::IsRunning();
 
+    /*
+     * Read the image before the running-service short-circuit. A live driver
+     * returns early below, and the badge still has to name the signer of the
+     * image that is loaded - leaving it blank made a working install report
+     * "driver signature none" and then call itself unsigned.
+     */
+    util::DriverSignature signature{};
+    if (util::FileExists(driverPath)) {
+        signature = util::InspectSignature(driverPath);
+        gate.signerValid = signature.valid;
+        gate.signerMicrosoft = signature.microsoft;
+        gate.signer = signature.subject;
+        gate.authority = signature.authority;
+    }
+
     if (gate.serviceRunning) {
         gate.canStart = true;
         gate.summary = L"KERNEL: ACTIVE";
@@ -1191,12 +1254,6 @@ KernelGate InspectKernel(const std::wstring& driverPath)
         gate.tag = L"no driver";
         return gate;
     }
-
-    const util::DriverSignature signature = util::InspectSignature(driverPath);
-    gate.signerValid = signature.valid;
-    gate.signerMicrosoft = signature.microsoft;
-    gate.signer = signature.subject;
-    gate.authority = signature.authority;
 
     /*
      * This is a prediction for the status badge and the plan. The kernel's

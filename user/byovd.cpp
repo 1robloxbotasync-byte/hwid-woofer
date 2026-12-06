@@ -3,6 +3,7 @@
 #include "util.h"
 
 #include <cstdio>
+#include <cwchar>
 #include <fstream>
 #include <map>
 #include <string>
@@ -98,6 +99,40 @@ std::wstring FirstLine(const std::wstring& text)
         }
     }
     return out;
+}
+
+std::wstring LineStartingWith(const std::wstring& text, const wchar_t* prefix)
+{
+    std::wstring line;
+    for (size_t at = 0; at <= text.size(); at++) {
+        if (at == text.size() || text[at] == L'\r' || text[at] == L'\n') {
+            if (!line.empty() && line.compare(0, wcslen(prefix), prefix) == 0) {
+                return line;
+            }
+            line.clear();
+            continue;
+        }
+        if (line.size() < 512) {
+            line.push_back(text[at]);
+        }
+    }
+    return std::wstring();
+}
+
+/*
+ * KDU marks its own diagnostics: "[!]" is an error, "[+]" is progress. The
+ * banner is never interesting, so failures quote the first marked line.
+ */
+std::wstring Diagnostic(const std::wstring& text)
+{
+    static const wchar_t* const kPrefixes[] = {L"[!]", L"[-]", L"[+]"};
+    for (const wchar_t* prefix : kPrefixes) {
+        const std::wstring line = LineStartingWith(text, prefix);
+        if (!line.empty()) {
+            return line;
+        }
+    }
+    return FirstLine(text);
 }
 
 bool RunCapture(const std::wstring& commandLine, DWORD& code, std::string& output,
@@ -209,16 +244,18 @@ bool byovd::Disable(const Config& config, std::wstring& error)
     }
 
     const std::wstring text = util::ToWide(output);
-    if (code != 0) {
-        error = L"kdu exited " + std::to_wstring(code);
-        const std::wstring first = FirstLine(text);
-        if (!first.empty()) {
-            error += L": " + first;
-        }
+    /*
+     * kdu.exe exits with the provider callback's own return value: 1 when the
+     * g_CiOptions write landed, 0 when the provider could not be created or
+     * the write failed. Any other code is one of KDU's own paths - 183 is "an
+     * instance is already running" - so only 1 counts as applied.
+     */
+    if (code != 1) {
+        error = L"kdu exited " + std::to_wstring(code) + L": " + Diagnostic(text);
         return false;
     }
     if (util::Verbose()) {
-        util::Logf(util::Level::Info, L"  kdu: %ls", FirstLine(text).c_str());
+        util::Logf(util::Level::Info, L"  kdu: %ls", Diagnostic(text).c_str());
     }
     error.clear();
     return true;

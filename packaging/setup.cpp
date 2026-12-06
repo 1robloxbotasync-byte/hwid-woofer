@@ -77,6 +77,14 @@ constexpr wchar_t kPayloadApp[] = L"PAYLOAD_APP";
 constexpr wchar_t kPayloadCli[] = L"PAYLOAD_CLI";
 constexpr wchar_t kPayloadSys[] = L"PAYLOAD_SYS";
 constexpr wchar_t kPayloadReadme[] = L"PAYLOAD_README";
+/*
+ * The free driver-load path travels with the installer. Without these three
+ * files next to hwidspoof.exe the tool only works while test signing is on,
+ * which is the one thing a user handing this to someone else cannot arrange.
+ */
+constexpr wchar_t kPayloadKdu[] = L"PAYLOAD_KDU";
+constexpr wchar_t kPayloadDrv64[] = L"PAYLOAD_DRV64";
+constexpr wchar_t kPayloadByovdIni[] = L"PAYLOAD_BYOVD_INI";
 
 /* ------------------------------------------------------------------ */
 /* Globals                                                             */
@@ -575,6 +583,53 @@ bool ExtractPayload(const wchar_t* name, const std::wstring& target, std::wstrin
     return true;
 }
 
+/*
+ * kdu.exe is a driver signature enforcement patcher; every scanner flags it,
+ * and Defender deletes it mid-install when it is not excluded first. Runs after
+ * the files land and before anything uses them. Tamper protection refuses these
+ * calls outright, and that refusal is reported rather than swallowed: from then
+ * on the file can disappear at any moment.
+ */
+bool ExcludeFromDefender(const std::wstring& directory)
+{
+    wchar_t systemDir[MAX_PATH]{};
+    if (GetSystemDirectoryW(systemDir, MAX_PATH) == 0) {
+        LogWarn(L"  Defender exclusion skipped: no system directory");
+        return false;
+    }
+    const std::wstring powershell = Join(systemDir, L"WindowsPowerShell\\v1.0\\powershell.exe");
+    if (GetFileAttributesW(powershell.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        LogWarn(L"  Defender exclusion skipped: PowerShell not found");
+        return false;
+    }
+
+    /* Single-quoted for PowerShell: the path cannot contain a quote here. */
+    const std::wstring script =
+        (std::wstring(L"-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \"") +
+         L"$ErrorActionPreference='Stop';" + L"try{" +
+         L"Add-MpPreference -ExclusionPath '" + directory + L"' -ErrorAction Stop;" +
+         L"Add-MpPreference -ExclusionProcess 'kdu.exe' -ErrorAction Stop;" +
+         L"exit 0}catch{exit 3}\"");
+
+    std::wstring output;
+    std::wstring error;
+    DWORD code = 0;
+    if (!RunCaptured(powershell, script, output, code, error)) {
+        LogWarn(L"  Defender exclusion failed: " + error);
+        return false;
+    }
+    if (code != 0) {
+        LogWarn(L"  Defender refused the exclusion: Tamper Protection is on.");
+        LogWarn(L"  Windows Security > Virus & threat protection > Manage settings >");
+        LogWarn(L"  Tamper Protection off, then run this installer again. Until then");
+        LogWarn(L"  Defender can delete byovd\\kdu.exe and the driver will only load");
+        LogWarn(L"  while test signing is on.");
+        return false;
+    }
+    LogOk(L"  Defender exclusion: " + directory);
+    return true;
+}
+
 /* ------------------------------------------------------------------ */
 /* Shortcuts                                                           */
 /* ------------------------------------------------------------------ */
@@ -786,22 +841,36 @@ bool Install(const std::wstring& directory, bool desktopShortcut, bool driverIma
     struct Item {
         const wchar_t* resource;
         const wchar_t* name;
+        const wchar_t* subdir; /* nullptr keeps the file in the install root */
         bool required;
     };
     const Item items[] = {
-        {kPayloadApp, L"hwidspoof.exe", true},
-        {kPayloadCli, L"hwidspoof-cli.exe", true},
-        {kPayloadReadme, L"README.md", false},
-        {kPayloadSys, L"storhlp.sys", false},
+        {kPayloadApp, L"hwidspoof.exe", nullptr, true},
+        {kPayloadCli, L"hwidspoof-cli.exe", nullptr, true},
+        {kPayloadReadme, L"README.md", nullptr, false},
+        {kPayloadSys, L"storhlp.sys", nullptr, false},
+        {kPayloadKdu, L"kdu.exe", L"byovd", false},
+        {kPayloadDrv64, L"drv64.dll", L"byovd", false},
+        {kPayloadByovdIni, L"byovd.ini", L"byovd", false},
     };
 
     uint64_t bytesOnDisk = 0;
     for (const Item& item : items) {
-        const std::wstring target = Join(directory, item.name);
+        std::wstring folder = directory;
+        if (item.subdir != nullptr) {
+            folder = Join(directory, item.subdir);
+            if (!EnsureDirectory(folder, error)) {
+                return false;
+            }
+        }
+        const std::wstring target = Join(folder, item.name);
         const bool wanted = (item.resource == kPayloadSys) ? driverImage : true;
         if (!HasPayload(item.resource)) {
             if (item.resource == kPayloadSys) {
                 LogWarn(L"  storhlp.sys is not bundled with this build - skipping");
+            } else if (item.resource == kPayloadKdu) {
+                LogWarn(L"  byovd is not bundled with this build - the driver will need");
+                LogWarn(L"  test signing on, or kdu.exe and drv64.dll copied in by hand");
             } else if (item.required) {
                 error = std::wstring(L"installer payload is incomplete: ") + item.name;
                 return false;
@@ -825,6 +894,14 @@ bool Install(const std::wstring& directory, bool desktopShortcut, bool driverIma
             CloseHandle(file);
         }
         LogOk(L"  " + target);
+    }
+
+    /*
+     * Only worth doing when the loader actually landed; an exclusion for a
+     * folder with no patcher in it is noise in the user's security settings.
+     */
+    if (HasPayload(kPayloadKdu)) {
+        (VOID)ExcludeFromDefender(directory);
     }
 
     /* The uninstall string has to point at something that outlives this run. */

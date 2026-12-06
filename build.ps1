@@ -359,6 +359,22 @@ if (-not $NoSetup -and -not $DriverOnly) {
     if ($driverPath -and (Test-Path $driverPath)) {
         $payload.Add(('PAYLOAD_SYS    RCDATA "{0}"' -f (ConvertTo-RcPath $driverPath)))
     }
+
+    # The free driver-load path, bundled so the installer is the whole story:
+    # without these three files a user needs test signing on, which nobody
+    # receiving this installer can arrange for a protected game.
+    $byovdBits = @(
+        @{ Resource = 'PAYLOAD_KDU';       Path = (Join-Path $outDir 'byovd\kdu.exe') },
+        @{ Resource = 'PAYLOAD_DRV64';     Path = (Join-Path $outDir 'byovd\drv64.dll') },
+        @{ Resource = 'PAYLOAD_BYOVD_INI'; Path = (Join-Path $outDir 'byovd\byovd.ini') }
+    )
+    foreach ($bit in $byovdBits) {
+        if (Test-Path $bit.Path) {
+            $payload.Add(('{0} RCDATA "{1}"' -f $bit.Resource, (ConvertTo-RcPath $bit.Path)))
+        } else {
+            Write-Host ("  warning: {0} is missing - the installer ships without the byovd loader" -f $bit.Path) -ForegroundColor Yellow
+        }
+    }
     $payloadFile = Join-Path $setupObj 'payload.rc'
     Set-Content -Path $payloadFile -Value ($payload -join "`r`n") -Encoding ASCII
 

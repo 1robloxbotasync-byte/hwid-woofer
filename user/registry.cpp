@@ -523,7 +523,7 @@ bool RegistrySpoofer::Apply(const Identity& identity, bool dryRun, std::wstring&
                  */
                 if (entry.present && entry.data.empty() && entry.type == REG_SZ) {
                     util::Logf(util::Level::Warn,
-                               L"  %ls\%ls is empty on this machine; not recorded as an "
+                               L"  %ls\\%ls is empty on this machine; not recorded as an "
                                L"original",
                                util::Redact(entry.subkey).c_str(), util::Redact(entry.value).c_str());
                     continue;

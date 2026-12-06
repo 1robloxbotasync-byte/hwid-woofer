@@ -169,21 +169,26 @@ signing off and Secure Boot untouched.
 exe\byovd\
     byovd.ini        configured below
     kdu.exe          Kernel Driver Utility (hfiref0x)
-    <vuln>.sys       the vulnerable driver you chose
+    drv64.dll        KDU provider table - required, kdu.exe loads it from its own folder
+    <vuln>.sys       only when the chosen provider needs a file
 ```
 
 `byovd.ini`:
 
 ```ini
 kdu=byovd\kdu.exe
-provider=11
+provider=1
 vulnerable=
-arguments=-prv {provider} -ps
+arguments=-prv {provider} -dse
 ```
 
-`provider` is a KDU exploit-table id - `kdu -list` prints them. Set
-`vulnerable` and reference `{vulnerable}` in `arguments` when the provider you
-pick needs a file instead of a built-in target.
+`provider` is a KDU exploit-table id - `kdu -list` prints them. Provider 1 is
+MSI RTCore64 (CVE-2019-16098): arbitrary kernel write, no build ceiling, no
+CR3 stub. `-dse` clears the signature check and exits - `-ps` is the
+process-eviction switch and is the wrong argument here.
+
+Without `drv64.dll` beside it, `kdu.exe` lists a single null provider and
+refuses to patch anything.
 
 Then:
 
@@ -203,6 +208,36 @@ What this costs instead of money: a known vulnerable driver on disk, a kernel
 state change that some anti-cheats look for, and a fingerprint that a
 properly signed image would not have. It is the free path, not the invisible
 one.
+
+Defender deletes `kdu.exe` on sight - `Behavior:Win32/Persistence.A!ml`, and
+once quarantined the file is refused even for reading. Every build of the
+installer adds an exclusion for its install folder to get ahead of that; the
+call is refused while Tamper Protection is on, and the setup log says so
+instead of pretending it worked.
+
+### Shipping it to somebody else
+
+The installer is the whole story. `build.ps1 -Sign` embeds `hwidspoof.exe`,
+`hwidspoof-cli.exe`, `storhlp.sys`, `README.md` and the three `exe\byovd\`
+files, and unpacks the loader into `<install>\byovd\`. Nothing has to be
+copied by hand and nothing has to be configured.
+
+On the receiving machine:
+
+1. Run `dist\HWID-Spoofer-Setup-<version>.exe` as administrator.
+2. If Tamper Protection is on, the exclusion cannot be added and the log says
+   so - turn it off once, run setup again, turn it back on afterwards.
+3. Open the app and press PERMANENT.
+
+BYOVD arms itself. When the signature gate would refuse the image and a
+`byovd\` folder is present, the patch runs before the service starts and the
+boot task is registered as `--reapply --byovd`. The GUI never has to be told,
+and `--byovd` on the command line still forces the patch on a machine whose
+gate looks fine.
+
+What the recipient needs: Windows 10/11 x64, an administrator account, and a
+KDU provider that still exists on their build - `kdu -list` answers that in
+one command.
 
 ### Test signing, Secure Boot and anti-cheat
 
