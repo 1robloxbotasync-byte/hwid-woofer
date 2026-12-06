@@ -69,7 +69,8 @@ bool ReadServedTable(std::vector<uint8_t>& table, std::wstring& error);
  * "hwidspoof --reapply --no-driver --no-network". Perma mode uses it so the
  * identity survives reboot on machines where the kernel image cannot load.
  */
-bool InstallBootTask(const std::wstring& executable, std::wstring& error);
+bool InstallBootTask(const std::wstring& executable, const std::wstring& arguments,
+                      std::wstring& error);
 bool RemoveBootTask(std::wstring& error);
 bool BootTaskInstalled();
 

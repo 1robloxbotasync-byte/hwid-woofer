@@ -1029,11 +1029,11 @@ bool InstallTask(const std::wstring& executable, const wchar_t* name, const wcha
 
 } // namespace
 
-bool InstallBootTask(const std::wstring& executable, std::wstring& error)
+bool InstallBootTask(const std::wstring& executable, const std::wstring& arguments,
+                      std::wstring& error)
 {
     return InstallTask(executable, kTaskName,
-                       L"Reapplies the stored hardware identity after boot.",
-                       L"--reapply --no-driver --no-network --no-task", error);
+                       L"Reapplies the stored hardware identity after boot.", arguments, error);
 }
 
 bool InstallRestoreTask(const std::wstring& executable, std::wstring& error)

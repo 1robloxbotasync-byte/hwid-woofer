@@ -42,6 +42,9 @@ struct Options {
     bool reveal = false;
     /* Arm the service and its config without starting it (next-boot arming). */
     bool stage = false;
+    /* Clear driver signature enforcement through a signed vulnerable driver
+       instead of enabling test signing. See byovd.h. */
+    bool byovd = false;
     /* Set when this restore is the one temp mode scheduled for the next boot. */
     bool tempRestore = false;
     uint64_t seed = 0;

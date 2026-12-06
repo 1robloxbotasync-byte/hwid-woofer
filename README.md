@@ -158,6 +158,52 @@ driver does not load while Secure Boot is enforcing.
 
 ---
 
+## BYOVD (free alternative to attestation signing)
+
+Attestation signing needs an EV certificate. The free route clears driver
+signature enforcement at boot instead, using a signed vulnerable driver to
+patch `g_CiOptions` - then the kernel loads `storhlp.sys` normally, with test
+signing off and Secure Boot untouched.
+
+```
+exe\byovd\
+    byovd.ini        configured below
+    kdu.exe          Kernel Driver Utility (hfiref0x)
+    <vuln>.sys       the vulnerable driver you chose
+```
+
+`byovd.ini`:
+
+```ini
+kdu=byovd\kdu.exe
+provider=11
+vulnerable=
+arguments=-prv {provider} -ps
+```
+
+`provider` is a KDU exploit-table id - `kdu -list` prints them. Set
+`vulnerable` and reference `{vulnerable}` in `arguments` when the provider you
+pick needs a file instead of a built-in target.
+
+Then:
+
+```powershell
+bcdedit /set testsigning off
+# reboot
+.\exe\hwidspoof-cli.exe --install --keep-profile --byovd
+.\exe\hwidspoof-cli.exe --status
+```
+
+With `--byovd` the service is armed DEMAND_START and the boot task becomes
+`--reapply --byovd`, so the patch is re-applied and the driver re-started at
+every boot. `--status` reports whether the config is present before anything
+is attempted.
+
+What this costs instead of money: a known vulnerable driver on disk, a kernel
+state change that some anti-cheats look for, and a fingerprint that a
+properly signed image would not have. It is the free path, not the invisible
+one.
+
 ### Test signing, Secure Boot and anti-cheat
 
 Test signing is not a preference that can be switched off at the end. Windows

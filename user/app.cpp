@@ -1,3 +1,4 @@
+#include "byovd.h"
 #include "driver_client.h"
 #include "identity.h"
 #include "network.h"
@@ -174,6 +175,8 @@ bool ParseArgs(int argc, wchar_t** argv, Options& options, std::wstring& error)
             options.keepProfile = true;
         } else if (arg == L"--stage") {
             options.stage = true;
+        } else if (arg == L"--byovd") {
+            options.byovd = true;
         } else if (arg == L"--reveal") {
             options.reveal = true;
         } else if (arg == L"-v" || arg == L"--verbose") {
@@ -503,6 +506,20 @@ int DoStatus(const Options& options)
     }
 
     /*
+     * The free path: a signed vulnerable driver clears the signature check for
+     * one boot. Reported whether or not it is configured, because "not set up"
+     * and "set up and failing" are different problems.
+     */
+    const byovd::Config byovdState = byovd::Load(util::ExeDirectory());
+    if (byovdState.found) {
+        util::Logf(util::Level::Info, L"  byovd              ready: %ls, provider %ls",
+                   byovdState.kdu.c_str(), byovdState.provider.c_str());
+    } else {
+        util::Logf(util::Level::Info, L"  byovd              not set up - %ls",
+                   byovdState.missing.c_str());
+    }
+
+    /*
      * The firmware table is read and written from ring 3, so it is reported
      * here whether or not the driver is loaded. It is the one kernel-class
      * surface that works under Secure Boot with only a local signature.
@@ -820,7 +837,14 @@ int DoSpoof(const Options& options)
 
     if (!options.noDriver) {
         const KernelGate gate = InspectKernel(options.driverPath);
-        const DWORD startType = options.perma ? SERVICE_AUTO_START : SERVICE_DEMAND_START;
+        /*
+         * An AUTO_START service is loaded by the kernel before any task can
+         * run, so on the BYOVD path it would be refused at that point and
+         * marked failed. The boot task starts it instead, after it has cleared
+         * the signature check, which is why this stays DEMAND_START there.
+         */
+        const DWORD startType = (options.perma && !options.byovd) ? SERVICE_AUTO_START
+                                                                 : SERVICE_DEMAND_START;
         util::Log(util::Level::Step,
                   options.perma ? L"Driver (AUTO_START, perma)" : L"Driver (demand start)");
         util::Logf(util::Level::Info, L"  platform: Secure Boot %ls, test signing %ls, image %ls",
@@ -830,6 +854,19 @@ int DoSpoof(const Options& options)
             util::Logf(util::Level::Warn, L"  expected: %ls", gate.blocker.c_str());
             util::Log(util::Level::Info,
                       L"  boot configuration is left alone; a refused load is rolled back");
+        }
+
+        if (options.byovd && !gate.canStart && !options.dryRun) {
+            util::Log(util::Level::Step, L"  Driver signature enforcement");
+            const byovd::Config byovdConfig = byovd::Load(util::ExeDirectory());
+            std::wstring byovdError;
+            if (!byovd::Disable(byovdConfig, byovdError)) {
+                util::Logf(util::Level::Warn, L"  %ls", byovdError.c_str());
+                util::Log(util::Level::Info,
+                          L"  carrying on; the kernel will refuse this image as it did before");
+            } else {
+                util::Log(util::Level::Ok, L"  g_CiOptions cleared for this boot only");
+            }
         }
 
         if (options.dryRun) {
@@ -980,7 +1017,11 @@ int DoSpoof(const Options& options)
         if (options.dryRun) {
             util::Log(util::Level::Info,
                       L"  dry-run: would register a SYSTEM ONSTART task for --reapply");
-        } else if (!smbios::InstallBootTask(util::ExePath(), error)) {
+        } else if (!smbios::InstallBootTask(
+                       util::ExePath(),
+                       options.byovd ? L"--reapply --byovd --no-network --no-task"
+                                     : L"--reapply --no-driver --no-network --no-task",
+                       error)) {
             util::Logf(util::Level::Error, L"  %ls", error.c_str());
             failures.push_back(L"boot task");
         } else {

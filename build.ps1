@@ -212,7 +212,8 @@ if (-not $DriverOnly) {
         'user\smbios.cpp',
         'user\network.cpp',
         'user\verify.cpp',
-        'user\driver_client.cpp'
+        'user\driver_client.cpp',
+        'user\byovd.cpp'
     ) | ForEach-Object { '"' + (Join-Path $root $_) + '"' }
 
     $obj = Join-Path $objDir 'user\'
