@@ -195,6 +195,105 @@ bool DriverClient::InstallAndStart(const std::wstring& driverPath, DWORD startTy
     return true;
 }
 
+namespace {
+
+/* RegistryMachineSYSTEMCurrentControlSetServices<name>Parameters */
+std::wstring ParametersKeyPath()
+{
+    return std::wstring(L"SYSTEM\\CurrentControlSet\\Services\\") + kServiceName +
+           L"\\Parameters";
+}
+
+bool WritePersistedConfig(const HWID_CONFIG& config, std::wstring& error)
+{
+    HKEY key = nullptr;
+    const LONG created = RegCreateKeyExW(HKEY_LOCAL_MACHINE, ParametersKeyPath().c_str(), 0,
+                                         nullptr, REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, nullptr,
+                                         &key, nullptr);
+    if (created != ERROR_SUCCESS) {
+        error = L"Cannot open the service Parameters key: " +
+                util::FormatWin32Error(static_cast<DWORD>(created));
+        return false;
+    }
+    const LONG written = RegSetValueExW(key, L"Config", 0, REG_BINARY,
+                                        reinterpret_cast<const BYTE*>(&config), sizeof(config));
+    RegCloseKey(key);
+    if (written != ERROR_SUCCESS) {
+        error = L"Cannot store the driver config: " +
+                util::FormatWin32Error(static_cast<DWORD>(written));
+        return false;
+    }
+    error.clear();
+    return true;
+}
+
+} // namespace
+
+bool DriverClient::StageForNextBoot(const std::wstring& driverPath, const HWID_CONFIG& config,
+                                    std::wstring& error)
+{
+    if (!util::FileExists(driverPath)) {
+        error = L"Driver file not found: " + driverPath;
+        return false;
+    }
+
+    const std::wstring installedPath = InstalledDriverPath();
+    if (_wcsicmp(installedPath.c_str(), driverPath.c_str()) != 0 &&
+        !CopyFileW(driverPath.c_str(), installedPath.c_str(), FALSE)) {
+        error = L"Cannot copy the driver to " + installedPath + L": " +
+                util::FormatWin32Error(GetLastError());
+        return false;
+    }
+
+    ScHandle scm;
+    scm.handle = OpenSCManagerW(nullptr, nullptr,
+                                SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE);
+    if (scm.handle == nullptr) {
+        error = L"OpenSCManager failed: " + util::FormatWin32Error(GetLastError());
+        return false;
+    }
+
+    const std::wstring imagePath = NtPath(installedPath);
+    ScHandle service;
+    service.handle = CreateServiceW(
+        scm.handle, kServiceName, kServiceDisplayName,
+        SERVICE_START | SERVICE_STOP | SERVICE_QUERY_STATUS | SERVICE_CHANGE_CONFIG | DELETE,
+        SERVICE_KERNEL_DRIVER, SERVICE_AUTO_START, SERVICE_ERROR_NORMAL, imagePath.c_str(),
+        nullptr, nullptr, nullptr, nullptr, nullptr);
+
+    if (service.handle == nullptr) {
+        const DWORD createError = GetLastError();
+        if (createError != ERROR_SERVICE_EXISTS && createError != ERROR_SERVICE_MARKED_FOR_DELETE) {
+            error = L"CreateService failed: " + util::FormatWin32Error(createError);
+            return false;
+        }
+        service.handle = OpenServiceW(scm.handle, kServiceName,
+                                      SERVICE_START | SERVICE_STOP | SERVICE_QUERY_STATUS |
+                                          SERVICE_CHANGE_CONFIG | DELETE);
+        if (service.handle == nullptr) {
+            error = L"OpenService failed: " + util::FormatWin32Error(GetLastError());
+            return false;
+        }
+        if (!ChangeServiceConfigW(service.handle, SERVICE_NO_CHANGE, SERVICE_AUTO_START,
+                                  SERVICE_NO_CHANGE, imagePath.c_str(), nullptr, nullptr, nullptr,
+                                  nullptr, nullptr, nullptr)) {
+            error = L"ChangeServiceConfig failed: " + util::FormatWin32Error(GetLastError());
+            return false;
+        }
+    }
+
+    if (!WritePersistedConfig(config, error)) {
+        (void)DeleteService(service.handle);
+        if (_wcsicmp(installedPath.c_str(), driverPath.c_str()) != 0) {
+            (VOID)DeleteFileW(installedPath.c_str());
+        }
+        return false;
+    }
+
+    error.clear();
+    return true;
+}
+
 bool DriverClient::StopAndDelete(std::wstring& error)
 {
     ScHandle scm;

@@ -95,6 +95,29 @@ values never leave the process in clear text:
 
 ---
 
+## First run on a fresh machine
+
+```powershell
+.\build.ps1 -Sign          # builds and signs every image with the test cert
+.\activate.ps1             # elevated: trusts the cert, enables test signing,
+                           # disables Memory Integrity, applies the identity and
+                           # stages the driver for the next boot
+# reboot
+.\exe\hwidspoof-cli.exe --verify
+```
+
+`activate.ps1` is idempotent and self-elevating. It reports `REBOOT REQUIRED`
+when test signing or the HVCI change is still pending, and after the reboot
+`--verify` should report every surface matching the profile with no further
+action: registry, hostname, MACs, EDID and the SMBIOS table are applied in
+user mode, and the driver applies disk, volume and `HARDWARE\DESCRIPTION` from
+the stored configuration before anyone logs in.
+
+HVCI (Memory Integrity) refuses a test-signed image even when test signing is
+on, which is why the script turns it off. Under Secure Boot none of this
+applies: the image must be attestation-signed, and the script leaves boot
+policy alone.
+
 ## Secure Boot
 
 Secure Boot is firmware policy: it loads only images chained to a Microsoft
@@ -143,6 +166,7 @@ driver does not load while Secure Boot is enforcing.
 - Admin rights for install, signing and any apply
 
 ```powershell
+.\activate.ps1           # trust cert, testsigning, HVCI off, apply + stage driver
 .\build.ps1              # GUI + CLI + driver + setup (driver skipped when no WDK)
 .\build.ps1 -UserOnly    # GUI + CLI + setup, no driver
 .\build.ps1 -NoSetup     # skip the installer
@@ -364,8 +388,15 @@ headless when given any.
 ```
 
 Flags: `--dry-run`, `--no-driver`, `--no-registry`, `--no-network`,
-`--no-task`, `--no-restart`, `--keep-profile`, `--profile <path>`, `--driver <path>`,
-`--seed <hex>`, `-v`.
+`--no-task`, `--no-restart`, `--keep-profile`, `--stage`, `--profile <path>`,
+`--driver <path>`, `--seed <hex>`, `-v`.
+
+`--stage` is the first-boot path on a machine whose boot policy will trust the
+image only after a reboot (test signing just turned on). It copies the image,
+creates the service `AUTO_START` and writes the `HWID_CONFIG` to
+`Services\StorHlp\Parameters\Config`, then stops: the kernel loads the same
+configuration itself at the next boot, before logon. Nothing is started, so a
+refused image cannot sit in the boot path in a running session.
 
 `--status` after a reboot should report `persisted config   1` and non-zero
 filter counts with no CLI run since boot. That is the proof perma mode is live.

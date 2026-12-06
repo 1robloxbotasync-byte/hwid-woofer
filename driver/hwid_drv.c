@@ -955,19 +955,46 @@ static VOID HwidPatchVolumeInformation(_In_ PIRP Irp, _In_ PHWID_PATCH_CONTEXT C
     PIO_STACK_LOCATION Stack = IoGetCurrentIrpStackLocation(Irp);
     PFILE_FS_VOLUME_INFORMATION Info;
 
-    if (Irp->AssociatedIrp.SystemBuffer == NULL) {
-        return;
-    }
     if (!NT_SUCCESS(Irp->IoStatus.Status) && Irp->IoStatus.Status != STATUS_BUFFER_OVERFLOW) {
         return;
     }
     if (Stack->Parameters.QueryVolume.FsInformationClass != FileFsVolumeInformation) {
         return;
     }
-    if (Stack->Parameters.QueryVolume.Length < sizeof(FILE_FS_VOLUME_INFORMATION)) {
+    if (Irp->IoStatus.Information < sizeof(FILE_FS_VOLUME_INFORMATION)) {
         return;
     }
-    Info = (PFILE_FS_VOLUME_INFORMATION)Irp->AssociatedIrp.SystemBuffer;
+
+    /*
+     * IRP_MJ_QUERY_VOLUME_INFORMATION is METHOD_NEITHER: the result never
+     * lands in SystemBuffer, it goes to the caller's own buffer. Patching it
+     * means writing that address, which is only legal at PASSIVE_LEVEL, so a
+     * completion that arrives raised leaves the value alone instead of
+     * risking the machine.
+     */
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return;
+    }
+
+    if (Irp->MdlAddress != NULL) {
+        Info = (PFILE_FS_VOLUME_INFORMATION)MmGetSystemAddressForMdlSafe(
+            Irp->MdlAddress, NormalPagePriority);
+    } else if (Irp->UserBuffer != NULL) {
+        if (Irp->RequestorMode == UserMode) {
+            __try {
+                ProbeForWrite(Irp->UserBuffer, sizeof(FILE_FS_VOLUME_INFORMATION), sizeof(ULONG));
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                return;
+            }
+        }
+        Info = (PFILE_FS_VOLUME_INFORMATION)Irp->UserBuffer;
+    } else {
+        return;
+    }
+
+    if (Info == NULL) {
+        return;
+    }
     Info->VolumeSerialNumber = Context->VolumeSerial;
 }
 

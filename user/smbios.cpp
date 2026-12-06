@@ -4,6 +4,7 @@
 #include "util.h"
 
 #include <cstring>
+#include <iterator>
 
 namespace smbios {
 namespace {
@@ -667,22 +668,127 @@ State Inspect(const Identity* identity)
     return state;
 }
 
+namespace {
+
+std::wstring XmlEscape(const std::wstring& text)
+{
+    std::wstring escaped;
+    escaped.reserve(text.size());
+    for (const wchar_t ch : text) {
+        switch (ch) {
+        case L'&': escaped += L"&amp;"; break;
+        case L'<': escaped += L"&lt;"; break;
+        case L'>': escaped += L"&gt;"; break;
+        case L'"': escaped += L"&quot;"; break;
+        case L'\'': escaped += L"&apos;"; break;
+        default: escaped.push_back(ch); break;
+        }
+    }
+    return escaped;
+}
+
+/*
+ * schtasks /TR parses its own argument string, so a quoted executable plus
+ * arguments cannot be nested inside it -- the inner quotes end the outer
+ * string and /Create fails with E_FAIL. A task XML carries Command and
+ * Arguments as separate elements, which is the only form that survives a
+ * path with spaces.
+ */
+std::vector<uint8_t> BuildBootTaskXml(const std::wstring& executable)
+{
+    const std::wstring command = XmlEscape(executable);
+    const std::wstring arguments = L"--reapply --no-driver --no-network --no-task";
+
+    std::wstring xml;
+    xml += L"<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n";
+    xml += L"<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n";
+    xml += L"  <RegistrationInfo>\r\n";
+    xml += L"    <Description>Reapplies the stored hardware identity after boot.</Description>\r\n";
+    xml += L"  </RegistrationInfo>\r\n";
+    xml += L"  <Triggers>\r\n";
+    xml += L"    <BootTrigger><Enabled>true</Enabled><Delay>PT15S</Delay></BootTrigger>\r\n";
+    xml += L"  </Triggers>\r\n";
+    xml += L"  <Principals>\r\n";
+    xml += L"    <Principal id=\"Author\">\r\n";
+    xml += L"      <UserId>S-1-5-18</UserId>\r\n";
+    xml += L"      <RunLevel>HighestAvailable</RunLevel>\r\n";
+    xml += L"    </Principal>\r\n";
+    xml += L"  </Principals>\r\n";
+    xml += L"  <Settings>\r\n";
+    xml += L"    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n";
+    xml += L"    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n";
+    xml += L"    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n";
+    xml += L"    <AllowHardTerminate>true</AllowHardTerminate>\r\n";
+    xml += L"    <StartWhenAvailable>true</StartWhenAvailable>\r\n";
+    xml += L"    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\r\n";
+    xml += L"    <AllowStartOnDemand>true</AllowStartOnDemand>\r\n";
+    xml += L"    <Enabled>true</Enabled>\r\n";
+    xml += L"    <Hidden>false</Hidden>\r\n";
+    xml += L"    <RunOnlyIfIdle>false</RunOnlyIfIdle>\r\n";
+    xml += L"    <WakeToRun>false</WakeToRun>\r\n";
+    xml += L"    <ExecutionTimeLimit>PT10M</ExecutionTimeLimit>\r\n";
+    xml += L"    <Priority>7</Priority>\r\n";
+    xml += L"  </Settings>\r\n";
+    xml += L"  <Actions Context=\"Author\">\r\n";
+    xml += L"    <Exec>\r\n";
+    xml += L"      <Command>" + command + L"</Command>\r\n";
+    xml += L"      <Arguments>" + arguments + L"</Arguments>\r\n";
+    xml += L"    </Exec>\r\n";
+    xml += L"  </Actions>\r\n";
+    xml += L"</Task>\r\n";
+
+    /* schtasks reads /XML as Unicode: little-endian with a BOM. */
+    std::vector<uint8_t> bytes;
+    bytes.reserve(2 + xml.size() * 2);
+    bytes.push_back(0xFF);
+    bytes.push_back(0xFE);
+    for (const wchar_t ch : xml) {
+        const uint16_t unit = static_cast<uint16_t>(ch);
+        bytes.push_back(static_cast<uint8_t>(unit & 0xFF));
+        bytes.push_back(static_cast<uint8_t>((unit >> 8) & 0xFF));
+    }
+    return bytes;
+}
+
+std::wstring TempFilePath(const wchar_t* name)
+{
+    wchar_t directory[MAX_PATH]{};
+    const DWORD length = GetTempPathW(static_cast<DWORD>(std::size(directory)), directory);
+    if (length == 0 || length >= std::size(directory)) {
+        return util::JoinPath(util::ExeDirectory(), name);
+    }
+    return std::wstring(directory) + name;
+}
+
+} // namespace
+
 bool InstallBootTask(const std::wstring& executable, std::wstring& error)
 {
     if (!util::FileExists(executable)) {
         error = L"Boot task target is missing: " + executable;
         return false;
     }
-    const std::wstring action = L"\"" + executable +
-                                L"\" --reapply --no-driver --no-network --no-task";
-    const std::wstring command = L"schtasks.exe /Create /F /TN \"" + std::wstring(kTaskName) +
-                                 L"\" /SC ONSTART /RU SYSTEM /RL HIGHEST /TR \"" + action + L"\"";
+
+    const std::wstring file = TempFilePath(L"hwidspoof-reapply.xml");
+    if (!util::WriteAllBytes(file, BuildBootTaskXml(executable))) {
+        error = L"Cannot write the task definition to " + file;
+        return false;
+    }
+
+    const std::wstring command =
+        L"schtasks.exe /Create /F /TN \"" + std::wstring(kTaskName) + L"\" /XML \"" + file + L"\"";
     DWORD code = 0;
-    if (!RunTool(command, code, error)) {
+    const bool launched = RunTool(command, code, error);
+    DeleteFileW(file.c_str());
+    if (!launched) {
         return false;
     }
     if (code != 0) {
-        error = L"schtasks /Create failed with exit code " + std::to_wstring(code);
+        error = L"schtasks /Create /XML failed with exit code " + std::to_wstring(code);
+        return false;
+    }
+    if (!BootTaskInstalled()) {
+        error = L"schtasks reported success but the task is not registered";
         return false;
     }
     return true;

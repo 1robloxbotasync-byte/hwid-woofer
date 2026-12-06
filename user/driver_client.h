@@ -16,6 +16,15 @@ public:
 
     static bool InstallAndStart(const std::wstring& driverPath, DWORD startType,
                                 std::wstring& error);
+    /*
+     * Writes the service, the image and the stored configuration without
+     * starting anything. Used when the boot policy will accept the image
+     * only after the next reboot (test signing enabled but not yet in
+     * effect): at boot the AUTO_START driver loads the same config and
+     * applies it before anyone logs in.
+     */
+    static bool StageForNextBoot(const std::wstring& driverPath, const HWID_CONFIG& config,
+                                 std::wstring& error);
     static bool StopAndDelete(std::wstring& error);
     static bool IsRunning();
 

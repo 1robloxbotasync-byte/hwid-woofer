@@ -59,6 +59,8 @@ void PrintUsage()
     util::Log(util::Level::Info, L"  --no-task        do not register the boot reapply task");
     util::Log(util::Level::Info, L"  --no-restart     do not cycle adapters after MAC change");
     util::Log(util::Level::Info, L"  --keep-profile   reuse the existing profile instead of regenerating");
+    util::Log(util::Level::Info, L"  --stage          perma: write the service and its config for the");
+    util::Log(util::Level::Info, L"                   next boot instead of starting the driver now");
     util::Log(util::Level::Info, L"  --reveal         print real values in clear instead of masking them");
     util::Log(util::Level::Info, L"                   (the log then holds this machine's true identifiers)");
     util::Log(util::Level::Info, L"  --profile <path> profile path (default: profile.ini next to the exe)");
@@ -161,6 +163,8 @@ bool ParseArgs(int argc, wchar_t** argv, Options& options, std::wstring& error)
             options.noRestart = true;
         } else if (arg == L"--keep-profile") {
             options.keepProfile = true;
+        } else if (arg == L"--stage") {
+            options.stage = true;
         } else if (arg == L"--reveal") {
             options.reveal = true;
         } else if (arg == L"-v" || arg == L"--verbose") {
@@ -628,6 +632,8 @@ int DoSpoof(const Options& options)
     DriverClient client;
     bool driverReady = false;
     bool taskArmed = false;
+    bool driverStaged = false;
+    const HWID_CONFIG config = BuildConfig(identity, options);
 
     if (!options.noDriver) {
         const KernelGate gate = InspectKernel(options.driverPath);
@@ -647,6 +653,23 @@ int DoSpoof(const Options& options)
             util::Logf(util::Level::Info, L"  dry-run: would install %ls and attach filters",
                        options.driverPath.c_str());
             driverReady = true;
+        } else if (options.stage && options.perma) {
+            /*
+             * The image is written now and loaded by the kernel at the next
+             * boot. Used when test signing is enabled in the boot store but
+             * is not in effect yet: starting here would only fail, and the
+             * rollback would throw away the work the reboot was for.
+             */
+            if (!DriverClient::StageForNextBoot(options.driverPath, config, error)) {
+                util::Logf(util::Level::Error, L"  %ls", error.c_str());
+                failures.push_back(L"driver staging");
+            } else {
+                driverStaged = true;
+                util::Log(util::Level::Ok,
+                          L"  staged: AUTO_START service, image copied, config stored");
+                util::Log(util::Level::Info,
+                          L"  the kernel loads it at the next boot; nothing starts now");
+            }
         } else if (!DriverClient::InstallAndStart(options.driverPath, startType, error)) {
             util::Logf(util::Level::Error, L"  %ls", error.c_str());
             util::Log(util::Level::Warn, L"  Continuing with registry and network only.");
@@ -707,7 +730,6 @@ int DoSpoof(const Options& options)
 
     if (driverReady) {
         util::Log(util::Level::Step, L"Driver configuration");
-        const HWID_CONFIG config = BuildConfig(identity, options);
         if (options.dryRun) {
             util::Logf(util::Level::Info, L"  dry-run: would send %zu bytes, flags 0x%08lX",
                        sizeof(config), config.Flags);
@@ -791,6 +813,11 @@ int DoSpoof(const Options& options)
                       L"Perma armed. The driver starts with Windows and reloads this identity.");
             util::Log(util::Level::Info,
                       L"Reboot once, then --status should show persisted=1 with no user action.");
+        } else if (options.perma && driverStaged) {
+            util::Log(util::Level::Ok,
+                      L"Perma staged. Reboot once: the driver loads before logon and applies");
+            util::Log(util::Level::Info,
+                      L"the stored config, then --status reports persisted=1 with no user action.");
         } else if (options.perma && taskArmed) {
             util::Log(util::Level::Ok,
                       L"Perma armed without the driver: the boot task reapplies this identity.");

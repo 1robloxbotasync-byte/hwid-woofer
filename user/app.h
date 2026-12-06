@@ -38,6 +38,8 @@ struct Options {
     bool verbose = false;
     /* Explicit ask before real values are printed in clear. */
     bool reveal = false;
+    /* Arm the service and its config without starting it (next-boot arming). */
+    bool stage = false;
     uint64_t seed = 0;
     std::wstring profilePath;
     std::wstring driverPath;
