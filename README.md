@@ -381,9 +381,18 @@ that volume's stack; a non-zero skipped count means the patch ran but had no
 safe buffer to write. It is the difference between a coverage bug and a timing
 bug, and it is the first line to read when a serial still comes back real.
 
-Re-installing over a running driver replaces the image without a reboot: the
-service is stopped, the `.sys` is copied and started again. A driver that was
-already loaded at boot used to make every copy fail with "in use".
+Re-installing over a running driver no longer fails on "in use". The copy is
+tried, then a short stop, and if the loaded image still will not release the
+file the new binary is written beside it and scheduled through
+`PendingFileRenameOperations`: the next boot starts on the new driver before
+anything loads it. A filter driver with live attached devices is not forced to
+unload mid-session — that wedged the service in `STOP_PENDING`, which is worse
+than a reboot.
+
+Applying a mode cancels the task that belongs to the other one: a perma apply
+removes a pending temporary drop-back, and a temporary apply removes the perma
+reapply task. Otherwise the two would race at boot and the last writer would
+win.
 | Verify | read every surface back and compare to the profile |
 | Status | boot policy, SMBIOS table state, boot task, driver filters, persisted flag |
 | Reverse spoof | put the real values back, log them masked, keep the service |

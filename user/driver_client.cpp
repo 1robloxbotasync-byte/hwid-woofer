@@ -39,28 +39,26 @@ std::wstring InstalledDriverPath()
     return std::wstring(systemDir) + L"\\drivers\\" + HWID_DRIVER_FILE;
 }
 
-/*
- * Stops a running instance so its image can be replaced. A driver that will
- * not stop is not an error worth failing the whole apply over: the copy fails
- * again and the caller reports that, which is the accurate message.
- */
-bool StopForReplace(const std::wstring& installedPath, std::wstring& error)
+/* Best-effort stop. A filter driver with attached devices may refuse to
+ * unload, and waiting forever on it leaves the service wedged in
+ * STOP_PENDING, so this gives up quickly and lets the caller fall back. */
+bool TryStopService(DWORD milliseconds)
 {
     SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
     if (scm == nullptr) {
-        error = L"OpenSCManager failed: " + util::FormatWin32Error(GetLastError());
         return false;
     }
     SC_HANDLE service = OpenServiceW(scm, kServiceName, SERVICE_STOP | SERVICE_QUERY_STATUS);
     if (service == nullptr) {
         CloseServiceHandle(scm);
-        /* Not installed yet: nothing is holding the file. */
         return true;
     }
 
     SERVICE_STATUS status{};
     (void)ControlService(service, SERVICE_CONTROL_STOP, &status);
-    for (int attempt = 0; attempt < 40; attempt++) {
+    bool stopped = false;
+    const ULONGLONG deadline = GetTickCount64() + milliseconds;
+    while (GetTickCount64() < deadline) {
         SERVICE_STATUS_PROCESS processStatus{};
         DWORD needed = 0;
         if (!QueryServiceStatusEx(service, SC_STATUS_PROCESS_INFO,
@@ -69,17 +67,70 @@ bool StopForReplace(const std::wstring& installedPath, std::wstring& error)
             break;
         }
         if (processStatus.dwCurrentState == SERVICE_STOPPED) {
+            stopped = true;
             break;
         }
-        Sleep(100);
+        if (processStatus.dwCurrentState == SERVICE_STOP_PENDING) {
+            Sleep(100);
+            continue;
+        }
+        break;
     }
     CloseServiceHandle(service);
     CloseServiceHandle(scm);
+    return stopped;
+}
 
-    if (!util::FileExists(installedPath)) {
-        error = L"The installed driver image disappeared while stopping the service";
+/*
+ * Puts the new image in place. Three outcomes:
+ *   - copied now
+ *   - copied after stopping the running instance
+ *   - scheduled to replace at the next boot, because the loaded image will
+ *     not release the file and a wedged service is worse than a reboot
+ */
+bool InstallImage(const std::wstring& driverPath, bool& deferred, std::wstring& error)
+{
+    deferred = false;
+    const std::wstring installedPath = InstalledDriverPath();
+    if (_wcsicmp(installedPath.c_str(), driverPath.c_str()) == 0) {
+        return true;
+    }
+    if (CopyFileW(driverPath.c_str(), installedPath.c_str(), FALSE)) {
+        return true;
+    }
+
+    const DWORD copyError = GetLastError();
+    if (copyError != ERROR_SHARING_VIOLATION && copyError != ERROR_ACCESS_DENIED &&
+        copyError != ERROR_USER_MAPPED_FILE) {
+        error = L"Cannot copy the driver to " + installedPath + L": " +
+                util::FormatWin32Error(copyError);
         return false;
     }
+
+    (void)TryStopService(5000);
+    if (CopyFileW(driverPath.c_str(), installedPath.c_str(), FALSE)) {
+        return true;
+    }
+
+    /*
+     * The kernel still owns the image. Stage it beside the live one and let
+     * the boot replace it: PendingFileRenameOperations runs before any driver
+     * loads, so the next boot starts on the new binary with no user action.
+     */
+    const std::wstring staged = installedPath + L".new";
+    if (!CopyFileW(driverPath.c_str(), staged.c_str(), FALSE)) {
+        error = L"Cannot stage the new driver at " + staged + L": " +
+                util::FormatWin32Error(GetLastError());
+        return false;
+    }
+    if (!MoveFileExW(staged.c_str(), installedPath.c_str(),
+                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_DELAY_UNTIL_REBOOT)) {
+        error = L"Cannot schedule the driver replacement: " +
+                util::FormatWin32Error(GetLastError());
+        (VOID)DeleteFileW(staged.c_str());
+        return false;
+    }
+    deferred = true;
     error.clear();
     return true;
 }
@@ -145,30 +196,16 @@ bool DriverClient::InstallAndStart(const std::wstring& driverPath, DWORD startTy
      */
     const std::wstring installedPath = InstalledDriverPath();
     const bool copied = _wcsicmp(installedPath.c_str(), driverPath.c_str()) != 0;
+    bool imageDeferred = false;
     if (copied) {
-        if (!CopyFileW(driverPath.c_str(), installedPath.c_str(), FALSE)) {
-            const DWORD copyError = GetLastError();
-            /*
-             * A loaded image cannot be overwritten. Updating an installed
-             * driver therefore means stopping the service, replacing the
-             * file and starting it again - otherwise every refresh of the
-             * .sys fails with "in use" and the machine keeps running the old
-             * build until the next boot.
-             */
-            if (copyError != ERROR_SHARING_VIOLATION && copyError != ERROR_ACCESS_DENIED &&
-                copyError != ERROR_USER_MAPPED_FILE) {
-                error = L"Cannot copy the driver to " + installedPath + L": " +
-                        util::FormatWin32Error(copyError);
-                return false;
-            }
-            if (!StopForReplace(installedPath, error)) {
-                return false;
-            }
-            if (!CopyFileW(driverPath.c_str(), installedPath.c_str(), FALSE)) {
-                error = L"Cannot copy the driver to " + installedPath + L": " +
-                        util::FormatWin32Error(GetLastError());
-                return false;
-            }
+        if (!InstallImage(driverPath, imageDeferred, error)) {
+            return false;
+        }
+        if (imageDeferred) {
+            util::Log(util::Level::Warn,
+                      L"  the loaded driver image cannot be replaced in this session");
+            util::Log(util::Level::Info,
+                      L"  new image staged; the boot swaps it in before any driver loads");
         }
     }
 
@@ -225,6 +262,25 @@ bool DriverClient::InstallAndStart(const std::wstring& driverPath, DWORD startTy
         }
     };
 
+    if (imageDeferred) {
+        /*
+         * The old image is still the one in memory. Starting here would
+         * succeed against it and change nothing, which reads as a successful
+         * update while the new code is not running. Leave the service armed
+         * for the boot instead and say what happened.
+         */
+        if (startType == SERVICE_AUTO_START &&
+            !ChangeServiceConfigW(service.handle, SERVICE_NO_CHANGE, SERVICE_AUTO_START,
+                                  SERVICE_NO_CHANGE, nullptr, nullptr, nullptr, nullptr, nullptr,
+                                  nullptr, nullptr)) {
+            error = L"Could not arm the service for boot: " +
+                    util::FormatWin32Error(GetLastError());
+            return false;
+        }
+        error.clear();
+        return true;
+    }
+
     DWORD startError = ERROR_SUCCESS;
     if (!StartServiceHandle(service.handle, startError)) {
         if (startError == ERROR_SERVICE_DISABLED) {
@@ -261,7 +317,7 @@ bool DriverClient::InstallAndStart(const std::wstring& driverPath, DWORD startTy
 
 namespace {
 
-/* RegistryMachineSYSTEMCurrentControlSetServices<name>Parameters */
+/* \Registry\Machine\SYSTEM\CurrentControlSet\Services\<name>\Parameters */
 std::wstring ParametersKeyPath()
 {
     return std::wstring(L"SYSTEM\\CurrentControlSet\\Services\\") + kServiceName +

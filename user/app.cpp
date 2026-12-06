@@ -800,6 +800,30 @@ int DoSpoof(const Options& options)
     }
 
     /*
+     * The two perma paths cancel each other. A pending temporary drop-back
+     * would restore the machine over the identity a perma apply just armed,
+     * and a reapply task would turn a temporary identity into a permanent
+     * one, so whichever mode is being applied owns the machine.
+     */
+    if (!options.dryRun && !options.noTask) {
+        if (options.mode == Mode::Temp) {
+            std::wstring taskError;
+            if (smbios::BootTaskInstalled() && !smbios::RemoveBootTask(taskError)) {
+                util::Logf(util::Level::Warn, L"  %ls", taskError.c_str());
+            }
+        } else if (smbios::RestoreTaskInstalled()) {
+            util::Log(util::Level::Step, L"Cancelling the pending temporary drop-back");
+            std::wstring taskError;
+            if (!smbios::RemoveRestoreTask(taskError)) {
+                util::Logf(util::Level::Warn, L"  %ls", taskError.c_str());
+                failures.push_back(L"temp restore task");
+            } else {
+                util::Log(util::Level::Ok, L"  drop-back task removed");
+            }
+        }
+    }
+
+    /*
      * Temp mode schedules its own undo. The task runs --restore once, at the
      * next boot, so the machine goes back to its own identifiers without the
      * user having to remember anything.
