@@ -150,6 +150,9 @@ static volatile LONG g_VolumeQueries;
 static volatile LONG g_VolumePatched;
 static volatile LONG g_VolumeDeferred;
 static volatile LONG g_VolumeSkipped;
+static volatile LONG g_VolumeSkipStatus;
+static volatile LONG g_VolumeSkipSize;
+static volatile LONG g_VolumeSkipIrql;
 static volatile LONG g_DiskQueries;
 static volatile LONG g_DiskPatched;
 
@@ -177,6 +180,11 @@ FLT_POSTOP_CALLBACK_STATUS HwidPostQueryVolume(_Inout_ PFLT_CALLBACK_DATA Data,
                                                _In_opt_ PVOID CompletionContext,
                                                _In_ FLT_POST_OPERATION_FLAGS Flags);
 
+FLT_POSTOP_CALLBACK_STATUS HwidPostQueryVolumeSafe(_Inout_ PFLT_CALLBACK_DATA Data,
+                                                   _In_ PCFLT_RELATED_OBJECTS FltObjects,
+                                                   _In_opt_ PVOID CompletionContext,
+                                                   _In_ FLT_POST_OPERATION_FLAGS Flags);
+
 FLT_PREOP_CALLBACK_STATUS HwidPreQueryVolume(_Inout_ PFLT_CALLBACK_DATA Data,
                                              _In_ PCFLT_RELATED_OBJECTS FltObjects,
                                              _Out_ PVOID *CompletionContext)
@@ -200,6 +208,38 @@ FLT_PREOP_CALLBACK_STATUS HwidPreQueryVolume(_Inout_ PFLT_CALLBACK_DATA Data,
     return FLT_PREOP_SUCCESS_NO_CALLBACK;
 }
 
+/* VolumeSerialNumber sits at offset 8, so a buffer holding at least up to
+   VolumeLabel can be patched; anything shorter is a size probe. */
+#define HWID_VOLUME_SERIAL_FLOOR \
+    FIELD_OFFSET(FILE_FS_VOLUME_INFORMATION, VolumeLabel)
+
+static void HwidPatchVolumeInfo(_Inout_ PFLT_CALLBACK_DATA Data, ULONG Serial)
+{
+    PFILE_FS_VOLUME_INFORMATION Info;
+
+    if (Serial == 0) {
+        return;
+    }
+    if (!NT_SUCCESS(Data->IoStatus.Status)) {
+        (VOID)InterlockedIncrement(&g_VolumeSkipStatus);
+        return;
+    }
+    if (Data->IoStatus.Information < HWID_VOLUME_SERIAL_FLOOR) {
+        if (Data->IoStatus.Information != 0) {
+            (VOID)InterlockedIncrement(&g_VolumeSkipSize);
+        }
+        return;
+    }
+    Info = (PFILE_FS_VOLUME_INFORMATION)
+        Data->Iopb->Parameters.QueryVolumeInformation.VolumeBuffer;
+    if (Info == NULL) {
+        (VOID)InterlockedIncrement(&g_VolumeSkipped);
+        return;
+    }
+    Info->VolumeSerialNumber = Serial;
+    (VOID)InterlockedIncrement(&g_VolumePatched);
+}
+
 FLT_POSTOP_CALLBACK_STATUS HwidPostQueryVolume(_Inout_ PFLT_CALLBACK_DATA Data,
                                                _In_ PCFLT_RELATED_OBJECTS FltObjects,
                                                _In_opt_ PVOID CompletionContext,
@@ -207,27 +247,39 @@ FLT_POSTOP_CALLBACK_STATUS HwidPostQueryVolume(_Inout_ PFLT_CALLBACK_DATA Data,
 {
     const ULONG Serial = (ULONG)(ULONG_PTR)CompletionContext;
 
+    if (Serial == 0) {
+        return FLT_POSTOP_FINISHED_PROCESSING;
+    }
+    /*
+     * A USB volume can complete this query at DISPATCH_LEVEL. Touching the
+     * caller's buffer there is not safe, so the patch is queued on a worker
+     * and the operation is held until it runs (measured: every D: query
+     * skipped, so the USB volume kept its firmware serial).
+     */
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        (VOID)InterlockedIncrement(&g_VolumeDeferred);
+        if (!FltDoCompletionProcessingWhenSafe(Data, FltObjects, CompletionContext, Flags,
+                                               HwidPostQueryVolumeSafe, NULL)) {
+            (VOID)InterlockedIncrement(&g_VolumeSkipIrql);
+            return FLT_POSTOP_FINISHED_PROCESSING;
+        }
+        return FLT_POSTOP_MORE_PROCESSING_REQUIRED;
+    }
+
+    HwidPatchVolumeInfo(Data, Serial);
+    return FLT_POSTOP_FINISHED_PROCESSING;
+}
+
+FLT_POSTOP_CALLBACK_STATUS HwidPostQueryVolumeSafe(_Inout_ PFLT_CALLBACK_DATA Data,
+                                                   _In_ PCFLT_RELATED_OBJECTS FltObjects,
+                                                   _In_opt_ PVOID CompletionContext,
+                                                   _In_ FLT_POST_OPERATION_FLAGS Flags)
+{
     UNREFERENCED_PARAMETER(FltObjects);
     UNREFERENCED_PARAMETER(Flags);
 
-    if (Serial == 0 || !NT_SUCCESS(Data->IoStatus.Status) ||
-        Data->IoStatus.Information < sizeof(FILE_FS_VOLUME_INFORMATION) ||
-        KeGetCurrentIrql() != PASSIVE_LEVEL) {
-        (VOID)InterlockedIncrement(&g_VolumeSkipped);
-        return FLT_POSTOP_FINISHED_PROCESSING;
-    }
-
-    {
-        PFILE_FS_VOLUME_INFORMATION Info =
-            (PFILE_FS_VOLUME_INFORMATION)
-                Data->Iopb->Parameters.QueryVolumeInformation.VolumeBuffer;
-        if (Info != NULL) {
-            Info->VolumeSerialNumber = Serial;
-            (VOID)InterlockedIncrement(&g_VolumePatched);
-        } else {
-            (VOID)InterlockedIncrement(&g_VolumeSkipped);
-        }
-    }
+    HwidPatchVolumeInfo(Data, (ULONG)(ULONG_PTR)CompletionContext);
+    FltCompletePendedPostOperation(Data);
     return FLT_POSTOP_FINISHED_PROCESSING;
 }
 
@@ -2053,6 +2105,9 @@ static NTSTATUS HwidGetStatus(_Out_ PHWID_STATUS StatusReport)
     StatusReport->VolumePatched = (ULONG)g_VolumePatched;
     StatusReport->VolumeDeferred = (ULONG)g_VolumeDeferred;
     StatusReport->VolumeSkipped = (ULONG)g_VolumeSkipped;
+    StatusReport->VolumeSkipStatus = (ULONG)g_VolumeSkipStatus;
+    StatusReport->VolumeSkipSize = (ULONG)g_VolumeSkipSize;
+    StatusReport->VolumeSkipIrql = (ULONG)g_VolumeSkipIrql;
     StatusReport->DiskQueries = (ULONG)g_DiskQueries;
     StatusReport->DiskPatched = (ULONG)g_DiskPatched;
     StatusReport->SmbiosReapplies = (ULONG)g_SmbiosReapplies;

@@ -136,6 +136,11 @@ typedef struct _HWID_STATUS {
     ULONG VolumePatched;
     ULONG VolumeDeferred;
     ULONG VolumeSkipped;
+    /* Why a seen query was not patched: failed status, buffer too small, or
+       the safe-completion queue refused it. */
+    ULONG VolumeSkipStatus;
+    ULONG VolumeSkipSize;
+    ULONG VolumeSkipIrql;
     ULONG DiskQueries;
     ULONG DiskPatched;
 
