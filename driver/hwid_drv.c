@@ -1198,7 +1198,8 @@ static VOID HwidWriteAtaString(_Out_writes_(DestLength) UCHAR *Dest, ULONG DestL
  * offset, so writing past the original length would eat its neighbour.
  */
 static VOID HwidPatchDescriptorString(_In_ PSTORAGE_DEVICE_DESCRIPTOR Descriptor,
-                                      _In_ ULONG OutputLength, _In_ ULONG Offset,
+                                      _In_ ULONG BufferLength, _Inout_ PULONG UsedLength,
+                                      _Inout_ PULONG OffsetField,
                                       _In_z_ const CHAR *Replacement)
 {
     ULONG Space;
@@ -1206,23 +1207,43 @@ static VOID HwidPatchDescriptorString(_In_ PSTORAGE_DEVICE_DESCRIPTOR Descriptor
     ULONG Wanted = 0;
     PCHAR Target;
 
-    if (Offset == 0 || Offset >= OutputLength || HwidStringEmpty(Replacement)) {
+    if (*OffsetField == 0 || *OffsetField >= BufferLength || HwidStringEmpty(Replacement)) {
         return;
     }
-    Space = OutputLength - Offset;
-    Target = (PCHAR)Descriptor + Offset;
+    Space = BufferLength - *OffsetField;
+    Target = (PCHAR)Descriptor + *OffsetField;
     while (Original + 1 < Space && Target[Original] != '\0') {
         Original++;
     }
     if (Original == 0) {
         return;
     }
-    while (Wanted + 1 < Space && Replacement[Wanted] != '\0') {
+    while (Replacement[Wanted] != '\0') {
         Wanted++;
     }
-    if (Wanted > Original) {
-        Wanted = Original;
+
+    if (Wanted <= Original) {
+        RtlCopyMemory(Target, Replacement, Wanted);
+        Target[Wanted] = '\0';
+        return;
     }
+
+    /*
+     * The invented model is longer than the real one, and the strings share
+     * one buffer with fixed offsets, so writing over the old value would eat
+     * the next field. Park the replacement after everything already returned
+     * and repoint the offset at it.
+     */
+    if (*UsedLength + Wanted + 1 <= BufferLength) {
+        PCHAR Tail = (PCHAR)Descriptor + *UsedLength;
+        RtlCopyMemory(Tail, Replacement, Wanted + 1);
+        *OffsetField = *UsedLength;
+        *UsedLength += Wanted + 1;
+        return;
+    }
+
+    /* No room to grow: shorten rather than corrupt the neighbour. */
+    Wanted = Original;
     RtlCopyMemory(Target, Replacement, Wanted);
     Target[Wanted] = '\0';
 }
@@ -1256,12 +1277,19 @@ static BOOLEAN HwidPatchStorageDescriptor(_In_ PIRP Irp, _In_ PHWID_PATCH_CONTEX
     }
     (VOID)RtlStringCchCopyNA((PCHAR)Descriptor + Offset, Space, Context->Serial, Space - 1);
 
-    HwidPatchDescriptorString(Descriptor, OutputLength, Descriptor->ProductIdOffset,
-                              Context->Model);
-    HwidPatchDescriptorString(Descriptor, OutputLength, Descriptor->ProductRevisionOffset,
-                              Context->Firmware);
-    HwidPatchDescriptorString(Descriptor, OutputLength, Descriptor->VendorIdOffset,
-                              Context->Vendor);
+    {
+        ULONG Used = (ULONG)Irp->IoStatus.Information;
+        if (Used < sizeof(STORAGE_DEVICE_DESCRIPTOR) || Used > OutputLength) {
+            Used = OutputLength;
+        }
+        HwidPatchDescriptorString(Descriptor, OutputLength, &Used, &Descriptor->ProductIdOffset,
+                                  Context->Model);
+        HwidPatchDescriptorString(Descriptor, OutputLength, &Used,
+                                  &Descriptor->ProductRevisionOffset, Context->Firmware);
+        HwidPatchDescriptorString(Descriptor, OutputLength, &Used, &Descriptor->VendorIdOffset,
+                                  Context->Vendor);
+        Irp->IoStatus.Information = Used;
+    }
     return TRUE;
 }
 
@@ -2386,34 +2414,68 @@ static NTSTATUS HwidPatchPhysicalSmbios(VOID)
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
+    /*
+     * Uncached: a cached mapping of the BIOS area can hand back stale or zero
+     * bytes, which is how the first attempt at this matched garbage and read a
+     * 3 MB table out of a 64K region.
+     */
     Physical.QuadPart = 0xF0000;
-    LowMemory = (PUCHAR)MmMapIoSpace(Physical, 0x10000, MmCached);
+    LowMemory = (PUCHAR)MmMapIoSpace(Physical, 0x10000, MmNonCached);
     if (LowMemory == NULL) {
         ExFreePoolWithTag(Served, HWID_TAG);
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
-    /* SMBIOS 3.0 entry point first, legacy 2.1 entry point second. */
+    /* SMBIOS 3.0 entry point first, legacy 2.1 entry point second. Both are
+       checksum-verified: a loose match in this area is easy and produces a
+       table address pointing at nothing. */
     for (ULONG Offset = 0; Offset + 0x20 <= 0x10000; Offset += 16) {
-        if (RtlEqualMemory(LowMemory + Offset, "_SM3_", 5)) {
-            Anchor = LowMemory + Offset;
-            RtlCopyMemory(&TableLength, Anchor + 0x0C, sizeof(ULONG));
-            RtlCopyMemory(&TableAddress, Anchor + 0x10, sizeof(ULONGLONG));
-            break;
+        if (!RtlEqualMemory(LowMemory + Offset, "_SM3_", 5)) {
+            continue;
         }
+        PUCHAR Candidate = LowMemory + Offset;
+        UCHAR Sum = 0;
+        if (Candidate[0x06] != 0x18) {
+            continue;
+        }
+        for (ULONG Index = 0; Index < 0x10; Index++) {
+            Sum = (UCHAR)(Sum + Candidate[Index]);
+        }
+        if (Sum != 0) {
+            continue;
+        }
+        RtlCopyMemory(&TableLength, Candidate + 0x0C, sizeof(ULONG));
+        RtlCopyMemory(&TableAddress, Candidate + 0x10, sizeof(ULONGLONG));
+        Anchor = Candidate;
+        break;
     }
     if (Anchor == NULL) {
         for (ULONG Offset = 0; Offset + 0x20 <= 0x10000; Offset += 16) {
-            if (RtlEqualMemory(LowMemory + Offset, "_SM_", 4)) {
+            if (!RtlEqualMemory(LowMemory + Offset, "_SM_", 4)) {
+                continue;
+            }
+            PUCHAR Candidate = LowMemory + Offset;
+            const UCHAR AnchorLength = Candidate[0x05];
+            UCHAR Sum = 0;
+            if (AnchorLength < 0x1F || AnchorLength > 0x40) {
+                continue;
+            }
+            for (ULONG Index = 0; Index < AnchorLength; Index++) {
+                Sum = (UCHAR)(Sum + Candidate[Index]);
+            }
+            if (Sum != 0) {
+                continue;
+            }
+            {
                 ULONG LegacyAddress = 0;
                 ULONG LegacyLength = 0;
-                Anchor = LowMemory + Offset;
-                RtlCopyMemory(&LegacyLength, Anchor + 0x1C, sizeof(ULONG));
-                RtlCopyMemory(&LegacyAddress, Anchor + 0x18, sizeof(ULONG));
+                RtlCopyMemory(&LegacyLength, Candidate + 0x1C, sizeof(ULONG));
+                RtlCopyMemory(&LegacyAddress, Candidate + 0x18, sizeof(ULONG));
                 TableLength = LegacyLength;
                 TableAddress = LegacyAddress;
-                break;
             }
+            Anchor = Candidate;
+            break;
         }
     }
     MmUnmapIoSpace(LowMemory, 0x10000);
@@ -2423,7 +2485,7 @@ static NTSTATUS HwidPatchPhysicalSmbios(VOID)
     g_PhysTableAddressHigh = (LONG)(ULONG)(TableAddress >> 32);
 
     if (Anchor == NULL || TableAddress == 0 || TableLength < 64 ||
-        TableLength > 0x100000ULL || ServedLength > TableLength) {
+        TableLength > 0x10000ULL || (TableAddress & 0xF) != 0 || ServedLength > TableLength) {
         ExFreePoolWithTag(Served, HWID_TAG);
         return STATUS_INVALID_PARAMETER;
     }

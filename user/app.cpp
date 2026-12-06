@@ -330,7 +330,14 @@ HWID_CONFIG BuildConfig(const Identity& identity, const Options& options)
     if (options.noRegistry) {
         config.Flags &= ~HWID_CFG_SMBIOS;
     }
-    if (options.perma && !options.noDriver) {
+    /*
+     * PERSIST is what makes the identity survive the boot. The boot task runs
+     * --reapply, which is not "perma" by flag - and that run used to clear the
+     * persisted configuration, so the very task meant to keep it alive wiped it
+     * and the next boot started with nothing.
+     */
+    if (!options.noDriver &&
+        (options.perma || (options.mode != Mode::Temp && smbios::BootTaskInstalled()))) {
         config.Flags |= HWID_CFG_PERSIST;
     }
 
