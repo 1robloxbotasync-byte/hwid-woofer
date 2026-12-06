@@ -2,9 +2,12 @@
 # Usage:  .\tools\publish.ps1 -Version 1.1.0 -BaseUrl https://your.host/robrun/
 param(
     [Parameter(Mandatory = $true)][string]$Version,
-    [string]$BaseUrl = "https://your.host/robrun/",
+    [string]$BaseUrl = "https://github.com/1robloxbotasync-byte/hwid-woofer/releases/download/",
+    [string]$Tag = "",
     [string]$Notes = ""
 )
+
+if (-not $Tag) { $Tag = 'v' + $Version }
 
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
@@ -29,7 +32,7 @@ foreach ($n in $names) {
     $src = Join-Path $root ('build_cpp\Release\' + $n)
     Copy-Item $src $stage -Force
     $h = (Get-FileHash -Algorithm SHA256 -Path $src).Hash.ToLower()
-    $files += [pscustomobject]@{ name = $n; url = ($BaseUrl + $Version + '/' + $n); sha256 = $h }
+    $files += [pscustomobject]@{ name = $n; url = ($BaseUrl + $Tag + '/' + $n); sha256 = $h }
 }
 
 # 4. manifest
