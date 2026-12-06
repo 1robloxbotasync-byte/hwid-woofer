@@ -158,6 +158,34 @@ driver does not load while Secure Boot is enforcing.
 
 ---
 
+### Test signing, Secure Boot and anti-cheat
+
+Test signing is not a preference that can be switched off at the end. Windows
+will not load a driver signed only by a locally trusted certificate once
+`testsigning` is off, and the kernel anti-cheats check for that state before the
+game starts. A machine in test mode either cannot launch a protected title or
+launches it into a flagged session, so nothing about a ban can be tested from
+there.
+
+The route to a driver that loads with test signing off and Secure Boot on is
+attestation signing:
+
+```powershell
+.\build.ps1 -Package -Certificate .\ev.pfx -CertificatePassword '...'
+```
+
+That stages `dist\driver\`, builds `storhlp.cat`, signs it with the EV
+certificate and produces `dist\hwidspoof-driver-<version>.cab`. Submit that CAB
+at <https://partner.microsoft.com/dashboard/hardware> as a driver submission
+with attestation signing enabled, then install the returned `storhlp.sys`. The
+attested image loads with `bcdedit /set testsigning off` and Secure Boot on,
+which is the state a protected game will run in.
+
+What an attested image does not fix: kernel anti-cheats also look at driver
+behaviour. A storage filter that rewrites INQUIRY data is not what a machine of
+the model being impersonated would be running, and that is a detection surface
+signing does not touch.
+
 ## Build
 
 - Visual Studio 2022, **Desktop development with C++**
@@ -313,6 +341,19 @@ configuration, so nothing survives the reboot.
 
 `--restore` cancels a pending drop-back as part of putting the machine back,
 so running it by hand before the reboot is the same as waiting for it.
+
+### Temp versus perma when the goal is a ban lift
+
+A ban is keyed to the identifier set the server saw. Temporary mode hands that
+set back at the next boot, so the account plays one session on a new machine and
+then re-associates with the banned one - the ban does not lift, it pauses.
+Permanent mode keeps the new set across every reboot, which is the only shape
+that stands up to a server-side fingerprint comparison. Use `--temp` when the
+point is not to change the machine, and `--install` when the point is to change
+who the machine looks like.
+
+Both modes cover the same surfaces. The difference is only what happens at the
+next boot: perma re-applies, temp reverts.
 
 ## Perma mode
 

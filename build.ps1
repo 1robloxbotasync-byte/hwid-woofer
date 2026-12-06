@@ -25,6 +25,7 @@ param(
     [switch]$NoSetup,
     [switch]$Sign,
     [switch]$Install,
+    [switch]$Package,
     [string]$Certificate,
     [string]$CertificatePassword,
     [string]$TimestampUrl = 'http://timestamp.digicert.com'
@@ -387,6 +388,66 @@ if (-not $NoSetup -and -not $DriverOnly) {
     $distPath = Join-Path $distDir ("HWID-Spoofer-Setup-{0}.exe" -f $version)
     Copy-Item -Path $setupPath -Destination $distPath -Force
     Write-Host ("  packaged {0}" -f $distPath) -ForegroundColor Green
+}
+
+# ---------------------------------------------------------------------
+# Attestation package
+#
+# This is the only route to a driver that loads with test signing off and
+# Secure Boot on. Windows will not start an image signed by a locally trusted
+# certificate once testsigning is off, and every kernel anti-cheat refuses to
+# run on a test-signed machine in the first place - so "turn test mode off and
+# play" requires this, not a setting.
+#
+# The package is what gets submitted to Partner Center: the INF, the catalog
+# built from it, and the binary. Microsoft verifies the catalog carries an EV
+# signature before it will issue the attestation signature.
+# ---------------------------------------------------------------------
+
+if ($Package) {
+    if (-not $driverPath -or -not (Test-Path $driverPath)) {
+        throw '-Package needs the built driver.'
+    }
+    if (-not $signPfx) {
+        throw '-Package needs the EV certificate: the catalog has to carry it before Microsoft will attest the package.'
+    }
+
+    $packageDir = Join-Path $distDir 'driver'
+    New-Item -ItemType Directory -Force -Path $packageDir | Out-Null
+    Copy-Item -Path $driverPath -Destination (Join-Path $packageDir 'storhlp.sys') -Force
+    Copy-Item -Path (Join-Path $root 'driver\hwidspoof.inf') -Destination (Join-Path $packageDir 'storhlp.inf') -Force
+
+    $kitsBin = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
+    $inf2cat = Get-ChildItem $kitsBin -Recurse -Filter Inf2Cat.exe -ErrorAction SilentlyContinue |
+        Where-Object { $_.FullName -like '*\x86\*' } |
+        Sort-Object FullName -Descending | Select-Object -First 1
+    if (-not $inf2cat) { throw 'Inf2Cat.exe not found. Install the Windows SDK.' }
+
+    Invoke-Cmd ("`"$($inf2cat.FullName)`" /os:10_X64,10_NI_X64 /driver:`"$packageDir`"") 'inf2cat'
+
+    $catalog = Join-Path $packageDir 'storhlp.cat'
+    if (-not (Test-Path $catalog)) { throw "catalog not produced: $catalog" }
+    Invoke-Sign -Path $catalog
+
+    # Attestation rejects a package whose catalog is unsigned or whose files
+    # are missing, and a .cab is the container the submission page expects.
+    $ddf = Join-Path $packageDir 'package.ddf'
+    $lines = @(
+        '.Set CabinetNameTemplate=hwidspoof-driver-' + $version + '.cab',
+        '.Set DiskDirectoryTemplate=' + $distDir,
+        '.Set Cabinet=on',
+        '.Set Compress=on',
+        'storhlp.sys',
+        'storhlp.inf',
+        'storhlp.cat'
+    )
+    Set-Content -Path $ddf -Value ($lines -join "`r`n") -Encoding ASCII
+    Invoke-Cmd ("cd /d `"$packageDir`" && makecab /f package.ddf") 'makecab'
+
+    $cab = Join-Path $distDir ('hwidspoof-driver-' + $version + '.cab')
+    Write-Host ("  packaged {0}" -f $cab) -ForegroundColor Green
+    Write-Host '  next: submit this CAB at https://partner.microsoft.com/dashboard/hardware' -ForegroundColor Cyan
+    Write-Host '  as a driver submission with attestation signing, then install the returned storhlp.sys.' -ForegroundColor Cyan
 }
 
 # ---------------------------------------------------------------------

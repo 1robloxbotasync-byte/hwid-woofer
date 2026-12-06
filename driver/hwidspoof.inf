@@ -1,0 +1,47 @@
+; hwidspoof.inf - installation package for the HWID Spoofer kernel component.
+;
+; The driver is not a PnP function driver. It attaches to disk and volume
+; devices that already exist and registers a minifilter, so nothing binds it to
+; a hardware ID. This INF therefore installs it as a legacy service.
+;
+; That shape is also what makes attestation signing possible for it: Microsoft
+; signs a package containing an INF, a catalog and the binary. A bare .sys has
+; nothing to sign against and cannot be submitted.
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderName%
+CatalogFile = storhlp.cat
+DriverVer   = 12/06/2026,1.0.0.0
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+storhlp.sys = 1,,
+
+[DestinationDirs]
+DefaultDestDir = 12
+
+[DefaultInstall.NTamd64]
+CopyFiles = DriverCopy
+
+[DefaultInstall.NTamd64.Services]
+AddService = StorHlp,0x00000002,DriverService
+
+[DriverCopy]
+storhlp.sys,,,2
+
+[DriverService]
+DisplayName    = %ServiceName%
+ServiceType    = 1
+StartType      = 2
+ErrorControl   = 1
+ServiceBinary  = %12%\storhlp.sys
+
+[Strings]
+ProviderName = "HWID Spoofer"
+DiskName     = "HWID Spoofer Driver"
+ServiceName  = "HWID Spoofer Support"
