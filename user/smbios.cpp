@@ -12,6 +12,7 @@ namespace {
 constexpr wchar_t kDataKey[] = L"SYSTEM\\CurrentControlSet\\Services\\mssmbios\\Data";
 constexpr wchar_t kValueName[] = L"SMBiosData";
 constexpr wchar_t kTaskName[] = L"HWID Spoofer Reapply";
+constexpr wchar_t kRestoreTaskName[] = L"HWID Spoofer Temp Restore";
 
 /*
  * The originals hold the machine's true firmware strings. They are sealed with
@@ -694,16 +695,17 @@ std::wstring XmlEscape(const std::wstring& text)
  * Arguments as separate elements, which is the only form that survives a
  * path with spaces.
  */
-std::vector<uint8_t> BuildBootTaskXml(const std::wstring& executable)
+std::vector<uint8_t> BuildBootTaskXml(const std::wstring& executable,
+                                     const std::wstring& description,
+                                     const std::wstring& arguments)
 {
     const std::wstring command = XmlEscape(executable);
-    const std::wstring arguments = L"--reapply --no-driver --no-network --no-task";
 
     std::wstring xml;
     xml += L"<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n";
     xml += L"<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n";
     xml += L"  <RegistrationInfo>\r\n";
-    xml += L"    <Description>Reapplies the stored hardware identity after boot.</Description>\r\n";
+    xml += L"    <Description>" + XmlEscape(description) + L"</Description>\r\n";
     xml += L"  </RegistrationInfo>\r\n";
     xml += L"  <Triggers>\r\n";
     xml += L"    <BootTrigger><Enabled>true</Enabled><Delay>PT15S</Delay></BootTrigger>\r\n";
@@ -762,21 +764,55 @@ std::wstring TempFilePath(const wchar_t* name)
 
 } // namespace
 
-bool InstallBootTask(const std::wstring& executable, std::wstring& error)
+namespace {
+
+bool TaskInstalled(const wchar_t* name)
+{
+    const std::wstring command =
+        L"schtasks.exe /Query /TN \"" + std::wstring(name) + L"\"";
+    DWORD code = 0;
+    std::wstring error;
+    if (!RunTool(command, code, error)) {
+        return false;
+    }
+    return code == 0;
+}
+
+bool RemoveTask(const wchar_t* name, std::wstring& error)
+{
+    if (!TaskInstalled(name)) {
+        /* Nothing registered: already in the wanted state, not a failure. */
+        return true;
+    }
+    const std::wstring command =
+        L"schtasks.exe /Delete /F /TN \"" + std::wstring(name) + L"\"";
+    DWORD code = 0;
+    if (!RunTool(command, code, error)) {
+        return false;
+    }
+    if (code != 0 || TaskInstalled(name)) {
+        error = L"schtasks /Delete failed with exit code " + std::to_wstring(code);
+        return false;
+    }
+    return true;
+}
+
+bool InstallTask(const std::wstring& executable, const wchar_t* name, const wchar_t* description,
+                 const std::wstring& arguments, std::wstring& error)
 {
     if (!util::FileExists(executable)) {
-        error = L"Boot task target is missing: " + executable;
+        error = L"Task target is missing: " + executable;
         return false;
     }
 
-    const std::wstring file = TempFilePath(L"hwidspoof-reapply.xml");
-    if (!util::WriteAllBytes(file, BuildBootTaskXml(executable))) {
+    const std::wstring file = TempFilePath(L"hwidspoof-task.xml");
+    if (!util::WriteAllBytes(file, BuildBootTaskXml(executable, description, arguments))) {
         error = L"Cannot write the task definition to " + file;
         return false;
     }
 
-    const std::wstring command =
-        L"schtasks.exe /Create /F /TN \"" + std::wstring(kTaskName) + L"\" /XML \"" + file + L"\"";
+    const std::wstring command = L"schtasks.exe /Create /F /TN \"" + std::wstring(name) +
+                                 L"\" /XML \"" + file + L"\"";
     DWORD code = 0;
     const bool launched = RunTool(command, code, error);
     DeleteFileW(file.c_str());
@@ -787,41 +823,47 @@ bool InstallBootTask(const std::wstring& executable, std::wstring& error)
         error = L"schtasks /Create /XML failed with exit code " + std::to_wstring(code);
         return false;
     }
-    if (!BootTaskInstalled()) {
+    if (!TaskInstalled(name)) {
         error = L"schtasks reported success but the task is not registered";
         return false;
     }
     return true;
 }
 
+} // namespace
+
+bool InstallBootTask(const std::wstring& executable, std::wstring& error)
+{
+    return InstallTask(executable, kTaskName,
+                       L"Reapplies the stored hardware identity after boot.",
+                       L"--reapply --no-driver --no-network --no-task", error);
+}
+
+bool InstallRestoreTask(const std::wstring& executable, std::wstring& error)
+{
+    return InstallTask(executable, kRestoreTaskName,
+                       L"Reverts the temporary hardware identity after one boot.",
+                       L"--restore --temp-restore --no-restart", error);
+}
+
+bool RestoreTaskInstalled()
+{
+    return TaskInstalled(kRestoreTaskName);
+}
+
 bool RemoveBootTask(std::wstring& error)
 {
-    if (!BootTaskInstalled()) {
-        /* Nothing registered: already in the wanted state, not a failure. */
-        return true;
-    }
-    const std::wstring command = L"schtasks.exe /Delete /F /TN \"" + std::wstring(kTaskName) + L"\"";
-    DWORD code = 0;
-    if (!RunTool(command, code, error)) {
-        return false;
-    }
-    if (code != 0 || BootTaskInstalled()) {
-        error = L"schtasks /Delete failed with exit code " + std::to_wstring(code);
-        return false;
-    }
-    return true;
+    return RemoveTask(kTaskName, error);
+}
+
+bool RemoveRestoreTask(std::wstring& error)
+{
+    return RemoveTask(kRestoreTaskName, error);
 }
 
 bool BootTaskInstalled()
 {
-    const std::wstring command =
-        L"schtasks.exe /Query /TN \"" + std::wstring(kTaskName) + L"\"";
-    DWORD code = 0;
-    std::wstring error;
-    if (!RunTool(command, code, error)) {
-        return false;
-    }
-    return code == 0;
+    return TaskInstalled(kTaskName);
 }
 
 } // namespace smbios

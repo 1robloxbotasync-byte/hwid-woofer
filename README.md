@@ -297,6 +297,23 @@ and the log says so.
 
 ---
 
+## Temp mode
+
+```powershell
+.\exe\hwidspoof.exe --temp            # identity now, gone at the next boot
+.\exe\hwidspoof.exe --temp --seed 0x51a9c3d0
+```
+
+Temp applies a fresh identity exactly like a normal run — driver on demand,
+registry, hostname, MACs, EDID, SMBIOS table — and registers one extra task:
+`HWID Spoofer Temp Restore`, SYSTEM, ONSTART, which runs
+`--restore --temp-restore --no-restart` after the next boot and then deletes
+itself. One boot cycle, no residue, no auto-start service and no stored
+configuration, so nothing survives the reboot.
+
+`--restore` cancels a pending drop-back as part of putting the machine back,
+so running it by hand before the reboot is the same as waiting for it.
+
 ## Perma mode
 
 ```powershell
@@ -347,10 +364,14 @@ then the service, then the boot task, then registry/NIC/EDID from `backup.ini`.
 
 Double-click `hwidspoof.exe`. It asks for admin up front, then gives you:
 
+| Card | Does |
+|---|---|
+| Temporary | new identity now, plus a SYSTEM boot task that restores after one boot |
+| Permanent | new identity, driver AUTO_START, config stored in the service key |
+| Restore | put the machine's real values back, cancel any pending drop-back |
+
 | Button | Does |
 |---|---|
-| Spoof now | new identity, driver on demand, everything applied |
-| Install perma | new identity, driver AUTO_START, config stored in the service key |
 | Reapply | push the stored profile again |
 | Verify | read every surface back and compare to the profile |
 | Status | boot policy, SMBIOS table state, boot task, driver filters, persisted flag |
@@ -378,6 +399,7 @@ headless when given any.
 
 ```powershell
 .\exe\hwidspoof-cli.exe --spoof          # one-shot identity, demand-start driver
+.\exe\hwidspoof-cli.exe --temp           # temporary: reverts itself after one boot
 .\exe\hwidspoof-cli.exe --install        # perma: AUTO_START + stored config
 .\exe\hwidspoof-cli.exe --reapply        # re-push the stored profile
 .\exe\hwidspoof-cli.exe --verify         # compare live values to the profile

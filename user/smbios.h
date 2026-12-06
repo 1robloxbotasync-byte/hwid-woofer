@@ -65,4 +65,13 @@ bool InstallBootTask(const std::wstring& executable, std::wstring& error);
 bool RemoveBootTask(std::wstring& error);
 bool BootTaskInstalled();
 
+/*
+ * Temporary identity drop-back. Temp mode applies the spoof now and registers
+ * this SYSTEM ONSTART task, which runs "hwidspoof --restore --temp-restore"
+ * after the next boot and then deletes itself. One boot cycle, no residue.
+ */
+bool InstallRestoreTask(const std::wstring& executable, std::wstring& error);
+bool RemoveRestoreTask(std::wstring& error);
+bool RestoreTaskInstalled();
+
 } // namespace smbios

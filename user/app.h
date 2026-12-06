@@ -16,6 +16,8 @@ inline constexpr wchar_t kVersion[] = HWID_VERSION_WIDE;
 enum class Mode {
     None,
     Spoof,
+    /* Applied now, reverted automatically after one boot. */
+    Temp,
     Reapply,
     Restore,
     Verify,
@@ -40,6 +42,8 @@ struct Options {
     bool reveal = false;
     /* Arm the service and its config without starting it (next-boot arming). */
     bool stage = false;
+    /* Set when this restore is the one temp mode scheduled for the next boot. */
+    bool tempRestore = false;
     uint64_t seed = 0;
     std::wstring profilePath;
     std::wstring driverPath;

@@ -34,6 +34,8 @@ void PrintUsage()
     util::Log(util::Level::Info, L"");
     util::Log(util::Level::Info, L"  hwidspoof --spoof [--seed <hex>] [flags]");
     util::Log(util::Level::Info, L"      Generate a new identity, load the driver, apply it.");
+    util::Log(util::Level::Info, L"  hwidspoof --temp [--seed <hex>] [flags]");
+    util::Log(util::Level::Info, L"      Temporary identity: applied now, reverted at the next boot.");
     util::Log(util::Level::Info, L"  hwidspoof --reapply");
     util::Log(util::Level::Info, L"      Re-apply the stored profile (after reboot / driver reload).");
     util::Log(util::Level::Info, L"  hwidspoof --verify");
@@ -75,6 +77,7 @@ bool NeedsElevation(const Options& options)
     }
     switch (options.mode) {
     case Mode::Spoof:
+    case Mode::Temp:
     case Mode::Reapply:
     case Mode::Install:
         return true;
@@ -133,6 +136,10 @@ bool ParseArgs(int argc, wchar_t** argv, Options& options, std::wstring& error)
 
         if (arg == L"--spoof") {
             setMode(Mode::Spoof);
+        } else if (arg == L"--temp") {
+            setMode(Mode::Temp);
+        } else if (arg == L"--temp-restore") {
+            options.tempRestore = true;
         } else if (arg == L"--reapply") {
             setMode(Mode::Reapply);
         } else if (arg == L"--restore") {
@@ -403,8 +410,14 @@ int DoStatus(const Options& options)
                        table.matchedFields, table.profileFields);
         }
     }
+    /* An unelevated query cannot see a SYSTEM task, and "absent" would be a
+       lie in the other direction. Say which it is. */
+    const std::wstring untasked = util::IsElevated() ? L"absent" : L"not checked (needs admin)";
     util::Logf(util::Level::Info, L"  boot task          %ls",
-               smbios::BootTaskInstalled() ? L"installed (SYSTEM, ONSTART)" : L"absent");
+               smbios::BootTaskInstalled() ? L"installed (SYSTEM, ONSTART)" : untasked.c_str());
+    util::Logf(util::Level::Info, L"  drop-back task     %ls",
+               smbios::RestoreTaskInstalled() ? L"armed (temp mode, next boot)"
+                                              : untasked.c_str());
 
     DriverClient client;
     std::wstring error;
@@ -439,6 +452,10 @@ int DoStatus(const Options& options)
 int DoRestore(const Options& options)
 {
     std::vector<std::wstring> failures;
+
+    if (options.tempRestore) {
+        util::Log(util::Level::Info, L"Running the scheduled drop-back for a temporary identity");
+    }
 
     util::Log(util::Level::Step, L"Clearing driver configuration");
     DriverClient client;
@@ -489,6 +506,20 @@ int DoRestore(const Options& options)
         }
         if (!options.noRestart && !options.dryRun && !guids.empty()) {
             (void)NetworkSpoofer::RestartAdapters(guids, error);
+        }
+    }
+
+    /*
+     * A restore cancels any pending temporary drop-back: leaving the task
+     * behind would fire a second restore on a machine that is already clean.
+     */
+    if (!options.dryRun) {
+        util::Log(util::Level::Step, L"Clearing the temporary drop-back task");
+        if (!smbios::RemoveRestoreTask(error)) {
+            util::Logf(util::Level::Warn, L"  %ls", error.c_str());
+            failures.push_back(L"temp restore task");
+        } else {
+            util::Log(util::Level::Ok, L"  no pending drop-back");
         }
     }
 
@@ -763,6 +794,27 @@ int DoSpoof(const Options& options)
         }
     }
 
+    /*
+     * Temp mode schedules its own undo. The task runs --restore once, at the
+     * next boot, so the machine goes back to its own identifiers without the
+     * user having to remember anything.
+     */
+    bool tempArmed = false;
+    if (options.mode == Mode::Temp && !options.noTask) {
+        util::Log(util::Level::Step, L"Drop-back task (one boot)");
+        if (options.dryRun) {
+            util::Log(util::Level::Info,
+                      L"  dry-run: would register a SYSTEM ONSTART task for --restore");
+        } else if (!smbios::InstallRestoreTask(util::ExePath(), error)) {
+            util::Logf(util::Level::Error, L"  %ls", error.c_str());
+            failures.push_back(L"temp restore task");
+        } else {
+            tempArmed = true;
+            util::Log(util::Level::Ok,
+                      L"  \"HWID Spoofer Temp Restore\" armed: the identity reverts at boot");
+        }
+    }
+
     if (!options.dryRun) {
         util::Log(util::Level::Step, L"Saving profile");
         if (!SaveIdentity(options.profilePath, identity, error)) {
@@ -818,6 +870,11 @@ int DoSpoof(const Options& options)
                       L"Perma staged. Reboot once: the driver loads before logon and applies");
             util::Log(util::Level::Info,
                       L"the stored config, then --status reports persisted=1 with no user action.");
+        } else if (options.mode == Mode::Temp && tempArmed) {
+            util::Log(util::Level::Ok,
+                      L"Temporary identity live. Reboot once and the machine is back to its own.");
+            util::Log(util::Level::Info,
+                      L"Nothing survives the boot: no stored config, no auto-start service.");
         } else if (options.perma && taskArmed) {
             util::Log(util::Level::Ok,
                       L"Perma armed without the driver: the boot task reapplies this identity.");
@@ -917,6 +974,7 @@ int Run(const Options& options)
     }
     switch (options.mode) {
     case Mode::Spoof:
+    case Mode::Temp:
     case Mode::Reapply:
     case Mode::Install:
         return DoSpoof(options);

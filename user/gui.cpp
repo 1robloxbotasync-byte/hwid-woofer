@@ -5,6 +5,7 @@
 #include <commctrl.h>
 #include <dwmapi.h>
 #include <shellapi.h>
+#include <tlhelp32.h>
 #include <uxtheme.h>
 #include <windowsx.h>
 
@@ -61,6 +62,7 @@ constexpr int kIdRestore = 1015;
 constexpr int kIdUninstall = 1016;
 constexpr int kIdElevate = 1017;
 constexpr int kIdRestart = 1018;
+constexpr int kIdTemp = 1019;
 constexpr int kIdLog = 1020;
 
 constexpr UINT kMsgDone = WM_APP + 1;
@@ -79,18 +81,22 @@ HWND g_skipNetwork = nullptr;
 HWND g_dryRun = nullptr;
 HWND g_reveal = nullptr;
 HWND g_elevate = nullptr;
-HWND g_buttons[8]{};
+HWND g_buttons[9]{};
 
 HBRUSH g_bgBrush = nullptr;
 HBRUSH g_panelBrush = nullptr;
 HFONT g_titleFont = nullptr;
+HFONT g_modeFont = nullptr;
 HFONT g_uiFont = nullptr;
 HFONT g_smallFont = nullptr;
+HFONT g_tinyFont = nullptr;
 HFONT g_logFont = nullptr;
 
 HANDLE g_thread = nullptr;
 bool g_running = false;
 bool g_elevated = false;
+/* Set when the handoff was attempted and no elevated copy appeared. */
+bool g_handoffMissed = false;
 app::Mode g_lastMode = app::Mode::None;
 app::Options g_base;
 std::unordered_map<HWND, bool> g_hover;
@@ -98,6 +104,63 @@ std::unordered_map<HWND, bool> g_hover;
 /* ------------------------------------------------------------------ */
 /* Helpers                                                             */
 /* ------------------------------------------------------------------ */
+
+std::wstring SelfImageName()
+{
+    const std::wstring exe = util::ExePath();
+    const size_t slash = exe.find_last_of(L"\\/");
+    return slash == std::wstring::npos ? exe : exe.substr(slash + 1);
+}
+
+/*
+ * Copies of this image that are running. The relaunch is only real when that
+ * number grows: ShellExecuteEx can return success and still leave nothing
+ * behind, and a window that closes with no child and no message reads as a
+ * crash.
+ */
+DWORD CountSelfProcesses()
+{
+    const std::wstring name = SelfImageName();
+    if (name.empty()) {
+        return 0;
+    }
+    const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot == INVALID_HANDLE_VALUE) {
+        return 0;
+    }
+    DWORD count = 0;
+    PROCESSENTRY32W entry{};
+    entry.dwSize = sizeof(entry);
+    if (Process32FirstW(snapshot, &entry)) {
+        do {
+            if (_wcsicmp(entry.szExeFile, name.c_str()) == 0) {
+                count++;
+            }
+        } while (Process32NextW(snapshot, &entry));
+    }
+    CloseHandle(snapshot);
+    return count;
+}
+
+/*
+ * Consent is granted before ShellExecuteEx returns, so the child is already on
+ * its way. A slow disk or a security product inspecting the image can still
+ * delay the process entry; 4 s covers that without leaving a second window
+ * behind when the child is merely late.
+ */
+bool WaitForElevatedChild(DWORD baseline)
+{
+    const ULONGLONG deadline = GetTickCount64() + 4000;
+    for (;;) {
+        if (CountSelfProcesses() > baseline) {
+            return true;
+        }
+        if (GetTickCount64() >= deadline) {
+            return false;
+        }
+        Sleep(50);
+    }
+}
 
 int Scale(int value)
 {
@@ -235,6 +298,12 @@ bool IsPrimary(int id)
     return id == kIdSpoof || id == kIdInstall;
 }
 
+/* Temporary is the loud-but-not-hero action: accent edge, dark fill. */
+bool IsAccentOutline(int id)
+{
+    return id == kIdTemp;
+}
+
 void FillRectColour(HDC dc, const RECT& rect, COLORREF colour)
 {
     const HBRUSH brush = CreateSolidBrush(colour);
@@ -263,6 +332,10 @@ void DrawActionButton(const DRAWITEMSTRUCT* item)
         fill = pressed ? kAccentPress : (hovered ? kAccentHover : kAccent);
         edge = kAccentEdge;
         text = RGB(255, 255, 255);
+    } else if (IsAccentOutline(item->CtlID)) {
+        fill = pressed ? kPanelPress : (hovered ? kPanelHover : kPanel);
+        edge = kAccentEdge;
+        text = kAccentEdge;
     } else {
         fill = pressed ? kPanelPress : (hovered ? kPanelHover : kPanel);
         edge = hovered ? kBorderHover : kBorder;
@@ -466,6 +539,8 @@ void StartJob(app::Mode mode)
 const wchar_t* DoneMessage(app::Mode mode)
 {
     switch (mode) {
+    case app::Mode::Temp:
+        return L"Temporary identity live - reboots back to the machine's own";
     case app::Mode::Spoof:
     case app::Mode::Install:
         return L"Done - reboot so every consumer sees the new identity";
@@ -632,18 +707,32 @@ HICON MakeAppIcon()
 
 void CreateFonts()
 {
-    g_titleFont = CreateFontW(-Scale(24), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+    g_titleFont = CreateFontW(-Scale(26), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
                               DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                              CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+                              CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI Semibold");
+    g_modeFont = CreateFontW(-Scale(16), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+                             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                             CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI Semibold");
     g_uiFont = CreateFontW(-Scale(15), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                            OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
                            DEFAULT_PITCH, L"Segoe UI");
     g_smallFont = CreateFontW(-Scale(12), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
                               DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                               CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
+    g_tinyFont = CreateFontW(-Scale(11), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+                             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                             CLEARTYPE_QUALITY, DEFAULT_PITCH, L"Segoe UI");
     g_logFont = CreateFontW(-Scale(13), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                             OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
                             FIXED_PITCH, L"Consolas");
+}
+
+/* One card: a drawn button plus the two lines that say what it does. */
+HWND MakeModeCard(HWND window, int id, const wchar_t* label, int x, int y, int w)
+{
+    const HWND button = MakeButton(window, id, label, x + 14, y + 14, w - 28, 46);
+    SendMessageW(button, WM_SETFONT, reinterpret_cast<WPARAM>(g_modeFont), TRUE);
+    return button;
 }
 
 void CreateControls(HWND window)
@@ -652,14 +741,14 @@ void CreateControls(HWND window)
     g_bgBrush = CreateSolidBrush(kBg);
     g_panelBrush = CreateSolidBrush(kPanel);
 
-    g_title = CreateWindowExW(0, L"STATIC", L"HWID SPOOFER", WS_CHILD | WS_VISIBLE, Scale(24),
-                              Scale(14), Scale(420), Scale(36), window, nullptr, nullptr, nullptr);
+    g_title = CreateWindowExW(0, L"STATIC", L"HWID SPOOFER", WS_CHILD | WS_VISIBLE, Scale(30),
+                              Scale(18), Scale(460), Scale(38), window, nullptr, nullptr, nullptr);
     SendMessageW(g_title, WM_SETFONT, reinterpret_cast<WPARAM>(g_titleFont), TRUE);
 
     g_subtitle = CreateWindowExW(0, L"STATIC",
-                                 L"kernel-assisted identity replacement \xB7 perma arming",
-                                 WS_CHILD | WS_VISIBLE, Scale(26), Scale(50), Scale(520),
-                                 Scale(22), window, nullptr, nullptr, nullptr);
+                                 L"kernel-assisted hardware identity  \xB7  temporary, permanent, reversible",
+                                 WS_CHILD | WS_VISIBLE, Scale(32), Scale(56), Scale(600),
+                                 Scale(20), window, nullptr, nullptr, nullptr);
     SendMessageW(g_subtitle, WM_SETFONT, reinterpret_cast<WPARAM>(g_smallFont), TRUE);
 
     /*
@@ -668,70 +757,64 @@ void CreateControls(HWND window)
      * at all, and it is the first thing worth knowing on a new machine.
      */
     g_kernelBadge = CreateWindowExW(0, L"STATIC", L"",
-                                    WS_CHILD | WS_VISIBLE | SS_RIGHT, Scale(420), Scale(16),
-                                    Scale(310), Scale(20), window, nullptr, nullptr, nullptr);
+                                    WS_CHILD | WS_VISIBLE | SS_RIGHT, Scale(540), Scale(24),
+                                    Scale(430), Scale(20), window, nullptr, nullptr, nullptr);
     SendMessageW(g_kernelBadge, WM_SETFONT, reinterpret_cast<WPARAM>(g_smallFont), TRUE);
 
-    const HWND seedLabel = CreateWindowExW(0, L"STATIC", L"SEED  \xB7  OPTIONAL", WS_CHILD | WS_VISIBLE,
-                                           Scale(24), Scale(88), Scale(220), Scale(18), window,
-                                           nullptr, nullptr, nullptr);
-    SendMessageW(seedLabel, WM_SETFONT, reinterpret_cast<WPARAM>(g_smallFont), TRUE);
-    g_seedLabel = seedLabel;
+    const std::wstring versionText = std::wstring(L"v") + app::kVersion;
+    const HWND version = CreateWindowExW(0, L"STATIC", versionText.c_str(),
+                                         WS_CHILD | WS_VISIBLE | SS_RIGHT, Scale(870),
+                                         Scale(48), Scale(100), Scale(18), window, nullptr,
+                                         nullptr, nullptr);
+    SendMessageW(version, WM_SETFONT, reinterpret_cast<WPARAM>(g_tinyFont), TRUE);
+
+    g_buttons[0] = MakeModeCard(window, kIdTemp, L"TEMPORARY", 30, 96, 300);
+    g_buttons[1] = MakeModeCard(window, kIdInstall, L"PERMANENT", 350, 96, 300);
+    g_buttons[2] = MakeModeCard(window, kIdRestore, L"RESTORE", 670, 96, 300);
+
+    g_buttons[3] = MakeButton(window, kIdReapply, L"Reapply", 30, 224, 120, 36);
+    g_buttons[4] = MakeButton(window, kIdVerify, L"Verify", 158, 224, 108, 36);
+    g_buttons[5] = MakeButton(window, kIdStatus, L"Status", 274, 224, 108, 36);
+    g_buttons[6] = MakeButton(window, kIdRestart, L"Restart PC", 390, 224, 130, 36);
+    g_buttons[7] = MakeButton(window, kIdUninstall, L"Uninstall", 528, 224, 124, 36);
+    if (!g_elevated) {
+        g_elevate = MakeButton(window, kIdElevate, L"Restart as admin", 660, 224, 200, 36);
+    }
 
     g_seed = CreateWindowExW(0, L"EDIT", L"",
                              WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL, Scale(30),
-                             Scale(113), Scale(288), Scale(26), window,
+                             Scale(298), Scale(240), Scale(28), window,
                              reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdSeed)), nullptr,
                              nullptr);
     SendMessageW(g_seed, WM_SETFONT, reinterpret_cast<WPARAM>(g_uiFont), TRUE);
     SendMessageW(g_seed, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN,
-                 MAKELPARAM(Scale(6), Scale(6)));
+                 MAKELPARAM(Scale(8), Scale(8)));
 
-    g_skipDriver = MakeCheck(window, kIdSkipDriver, L"skip driver", 344, 112, 100);
-    g_skipRegistry = MakeCheck(window, kIdSkipRegistry, L"skip registry", 452, 112, 112);
-    g_skipNetwork = MakeCheck(window, kIdSkipNetwork, L"skip network", 572, 112, 104);
-    g_dryRun = MakeCheck(window, kIdDryRun, L"dry run", 684, 112, 76);
+    g_skipDriver = MakeCheck(window, kIdSkipDriver, L"skip driver", 292, 300, 110);
+    g_skipRegistry = MakeCheck(window, kIdSkipRegistry, L"skip registry", 406, 300, 118);
+    g_skipNetwork = MakeCheck(window, kIdSkipNetwork, L"skip network", 528, 300, 118);
+    g_dryRun = MakeCheck(window, kIdDryRun, L"dry run", 650, 300, 92);
     /* Reveal is the one tick that changes what the log says, not what the tool
        does. It sits with the other ticks because that is where it will be
        looked for, and it is off on every start. */
-    g_reveal = MakeCheck(window, kIdReveal, L"reveal reals", 766, 112, 110);
-
-    g_buttons[0] = MakeButton(window, kIdSpoof, L"Spoof now", 24, 160, 160, 42);
-    g_buttons[1] = MakeButton(window, kIdInstall, L"Install perma", 192, 160, 180, 42);
-    g_buttons[2] = MakeButton(window, kIdReapply, L"Reapply", 380, 160, 128, 42);
-    g_buttons[3] = MakeButton(window, kIdVerify, L"Verify", 516, 160, 110, 42);
-
-    g_buttons[4] = MakeButton(window, kIdStatus, L"Status", 24, 212, 128, 38);
-    g_buttons[5] = MakeButton(window, kIdRestore, L"Reverse spoof", 160, 212, 176, 38);
-    g_buttons[6] = MakeButton(window, kIdRestart, L"Restart PC", 344, 212, 140, 38);
-    g_buttons[7] = MakeButton(window, kIdUninstall, L"Uninstall", 492, 212, 140, 38);
-
-    if (!g_elevated) {
-        g_elevate = MakeButton(window, kIdElevate, L"Restart as admin", 644, 212, 190, 38);
-    }
+    g_reveal = MakeCheck(window, kIdReveal, L"reveal reals", 750, 300, 120);
 
     g_log = CreateWindowExW(
         0, L"EDIT", L"",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | ES_MULTILINE | ES_READONLY |
             ES_AUTOVSCROLL,
-        Scale(26), Scale(278), Scale(848), Scale(308), window,
+        Scale(44), Scale(382), Scale(912), Scale(300), window,
         reinterpret_cast<HMENU>(static_cast<INT_PTR>(kIdLog)), nullptr, nullptr);
     SendMessageW(g_log, WM_SETFONT, reinterpret_cast<WPARAM>(g_logFont), TRUE);
     SendMessageW(g_log, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN,
                  MAKELPARAM(Scale(8), Scale(8)));
     (VOID)SetWindowTheme(g_log, L"DarkMode_Explorer", nullptr);
 
-    g_status = CreateWindowExW(0, L"STATIC", L"Starting...", WS_CHILD | WS_VISIBLE, Scale(26),
-                               Scale(600), Scale(700), Scale(22), window, nullptr, nullptr,
+    g_status = CreateWindowExW(0, L"STATIC", L"Starting...", WS_CHILD | WS_VISIBLE, Scale(32),
+                               Scale(706), Scale(860), Scale(22), window, nullptr, nullptr,
                                nullptr);
     SendMessageW(g_status, WM_SETFONT, reinterpret_cast<WPARAM>(g_smallFont), TRUE);
 
-    const std::wstring versionText = std::wstring(L"v") + app::kVersion;
-    const HWND version = CreateWindowExW(0, L"STATIC", versionText.c_str(),
-                                         WS_CHILD | WS_VISIBLE, Scale(742), Scale(18),
-                                         Scale(130), Scale(20), window, nullptr, nullptr,
-                                         nullptr);
-    SendMessageW(version, WM_SETFONT, reinterpret_cast<WPARAM>(g_smallFont), TRUE);
     SetStatus(L"Idle", kTextDim);
     RefreshKernel();
 
@@ -751,14 +834,14 @@ void CreateControls(HWND window)
 
     AppendLog(L"HWID Spoofer " + std::wstring(app::kVersion));
     AppendLog(L"");
-    AppendLog(L"Spoof now      new identity, driver on demand, everything applied");
-    AppendLog(L"Install perma  new identity, driver at every boot, config stored");
-    AppendLog(L"Reapply        push the stored profile again");
-    AppendLog(L"Verify         read every surface back and compare");
-    AppendLog(L"Status         driver filters, SMBIOS state, persisted flag");
-    AppendLog(L"Reverse spoof  put the real values back, masked in the log");
-    AppendLog(L"Restart PC     reboot so registry, hostname and volumes settle");
-    AppendLog(L"Uninstall      restore, delete the config, remove the service");
+    AppendLog(L"Temporary   new identity now; a boot task restores it at the next boot");
+    AppendLog(L"Permanent   new identity, auto-start driver, re-armed at every boot");
+    AppendLog(L"Restore     put the machine's real identifiers back, revert everything");
+    AppendLog(L"Reapply     push the stored profile again after a reboot");
+    AppendLog(L"Verify      read every surface back and compare to the profile");
+    AppendLog(L"Status      driver filters, SMBIOS state, stored config, tasks");
+    AppendLog(L"Restart PC  reboot so registry, hostname and volumes settle");
+    AppendLog(L"Uninstall   restore, delete the config, remove the service and tasks");
     AppendLog(L"");
     AppendLog(L"real values are masked in this log; only profile values print in clear");
     AppendLog(L"tick \"reveal reals\" before a job to print them in clear instead");
@@ -788,6 +871,10 @@ void CreateControls(HWND window)
     }
 
     if (!g_elevated) {
+        if (g_handoffMissed) {
+            AppendLog(L"elevation handoff did not land: no elevated copy started");
+            AppendLog(L"the window stays open read-only; use Restart as admin");
+        }
         AppendLog(L"running unelevated: actions are disabled until you restart as admin");
     }
 }
@@ -801,34 +888,77 @@ void PaintChrome(HWND window)
     GetClientRect(window, &client);
     FillRect(dc, &client, g_bgBrush);
 
-    /* Accent rule under the header. */
+    /* Accent rule across the top and a hairline under the header. */
     RECT rule{0, 0, client.right, Scale(3)};
-    RECT headerRule{Scale(24), Scale(80), client.right - Scale(24), Scale(81)};
+    RECT headerRule{Scale(30), Scale(84), client.right - Scale(30), Scale(85)};
     FillRectColour(dc, rule, kAccent);
     FillRectColour(dc, headerRule, kBorder);
 
-    /* Frame behind the log pane. */
-    RECT frame{Scale(20), Scale(270), client.right - Scale(20), Scale(594)};
-    const HBRUSH panel = CreateSolidBrush(kPanel);
-    const HPEN pen = CreatePen(PS_SOLID, 1, kBorder);
-    const HGDIOBJ oldBrush = SelectObject(dc, panel);
-    const HGDIOBJ oldPen = SelectObject(dc, pen);
-    RoundRect(dc, frame.left, frame.top, frame.right, frame.bottom, Scale(12), Scale(12));
+    const auto panelFrame = [&](const RECT& frame, COLORREF fill, COLORREF edge) {
+        const HBRUSH brush = CreateSolidBrush(fill);
+        const HPEN pen = CreatePen(PS_SOLID, 1, edge);
+        const HGDIOBJ oldBrush = SelectObject(dc, brush);
+        const HGDIOBJ oldPen = SelectObject(dc, pen);
+        RoundRect(dc, frame.left, frame.top, frame.right, frame.bottom, Scale(12), Scale(12));
+        SelectObject(dc, oldBrush);
+        SelectObject(dc, oldPen);
+        DeleteObject(brush);
+        DeleteObject(pen);
+    };
 
-    /* Frame behind the seed field, same language as the log. */
-    RECT input{Scale(24), Scale(106), Scale(324), Scale(142)};
-    const HBRUSH inputFill = CreateSolidBrush(RGB(14, 9, 22));
-    SelectObject(dc, inputFill);
-    RoundRect(dc, input.left, input.top, input.right, input.bottom, Scale(8), Scale(8));
-    DeleteObject(inputFill);
+    /* One frame per mode card, so the three choices read as three doors. */
+    for (int index = 0; index < 3; index++) {
+        RECT card{Scale(30 + index * 320), Scale(96), Scale(330 + index * 320), Scale(202)};
+        panelFrame(card, kPanelOff, kBorder);
+    }
 
-    SelectObject(dc, oldBrush);
-    SelectObject(dc, oldPen);
-    DeleteObject(panel);
-    DeleteObject(pen);
+    /*
+     * Text that sits on a panel is drawn here, not with a STATIC control: a
+     * static paints its own background from WM_CTLCOLORSTATIC, and a black
+     * rectangle behind a caption on a purple panel is exactly the seam that
+     * makes a dark UI look assembled from spare parts.
+     */
+    const auto caption = [&](const wchar_t* text, int x, int y, int w, HFONT font,
+                             COLORREF colour) {
+        RECT area{Scale(x), Scale(y), Scale(x + w), Scale(y + Scale(18))};
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, colour);
+        const HGDIOBJ previous = SelectObject(dc, font);
+        DrawTextW(dc, text, -1, &area, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS);
+        SelectObject(dc, previous);
+    };
 
-    /* Status strip line. */
-    RECT strip{Scale(24), Scale(596), client.right - Scale(24), Scale(597)};
+    const wchar_t* cardLines[3][2] = {
+        {L"New identity now, reverted at the next boot.",
+         L"one boot cycle \xB7 no stored config"},
+        {L"New identity, re-armed at every boot.",
+         L"auto-start driver \xB7 SYSTEM reapply task"},
+        {L"Put this machine's real identifiers back.",
+         L"registry \xB7 SMBIOS \xB7 MACs \xB7 driver config"},
+    };
+    for (int index = 0; index < 3; index++) {
+        const int left = 46 + index * 320;
+        caption(cardLines[index][0], left, 166, 268, g_smallFont, kTextDim);
+        caption(cardLines[index][1], left, 184, 268, g_tinyFont, kTextOff);
+    }
+
+    /* Options strip behind the seed field and the ticks. */
+    RECT options{Scale(24), Scale(270), client.right - Scale(24), Scale(340)};
+    panelFrame(options, RGB(13, 8, 20), RGB(30, 20, 46));
+
+    /* The seed field gets its own lit edge; without it the edit is invisible
+       on the strip. */
+    RECT input{Scale(30), Scale(297), Scale(270), Scale(327)};
+    panelFrame(input, RGB(24, 16, 36), kBorderHover);
+    caption(L"SEED  \xB7  OPTIONAL", 30, 278, 240, g_tinyFont, kTextOff);
+
+    /* Activity frame, with its header drawn on the panel. */
+    RECT logFrame{Scale(30), Scale(352), client.right - Scale(30), Scale(700)};
+    panelFrame(logFrame, kPanel, kBorder);
+    caption(L"ACTIVITY", 46, 360, 200, g_tinyFont, kTextOff);
+
+    /* Status hairline. */
+    RECT strip{Scale(30), Scale(697), client.right - Scale(30), Scale(698)};
     FillRectColour(dc, strip, kBorder);
 
     EndPaint(window, &paint);
@@ -859,9 +989,9 @@ LRESULT OnCtlColour(UINT message, WPARAM wparam, LPARAM lparam)
         SetTextColor(dc, RGB(214, 206, 230));
         return reinterpret_cast<LRESULT>(g_panelBrush);
     } else if (control == g_seed) {
-        SetBkColor(dc, RGB(14, 9, 22));
+        SetBkColor(dc, RGB(24, 16, 36));
         SetTextColor(dc, kText);
-        static HBRUSH input = CreateSolidBrush(RGB(14, 9, 22));
+        static HBRUSH input = CreateSolidBrush(RGB(24, 16, 36));
         return reinterpret_cast<LRESULT>(input);
     }
     UNREFERENCED_PARAMETER(message);
@@ -874,14 +1004,14 @@ LRESULT OnDrawItem(const DRAWITEMSTRUCT* item)
     if (item == nullptr || item->CtlType != ODT_BUTTON) {
         return FALSE;
     }
-    if (IsPrimary(item->CtlID) || item->CtlID == kIdReapply || item->CtlID == kIdVerify ||
+    if (IsPrimary(item->CtlID) || IsAccentOutline(item->CtlID) ||
+        item->CtlID == kIdReapply || item->CtlID == kIdVerify ||
         item->CtlID == kIdStatus || item->CtlID == kIdRestore || item->CtlID == kIdUninstall ||
         item->CtlID == kIdRestart || item->CtlID == kIdElevate) {
         DrawActionButton(item);
         return TRUE;
     }
-    if (item->CtlID == kIdSkipDriver || item->CtlID == kIdSkipRegistry ||
-        item->CtlID == kIdSkipNetwork || item->CtlID == kIdDryRun) {
+    if (IsCheckId(item->CtlID)) {
         DrawCheckBox(item);
         return TRUE;
     }
@@ -905,8 +1035,8 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
 
     case WM_GETMINMAXINFO: {
         auto* info = reinterpret_cast<MINMAXINFO*>(lparam);
-        info->ptMinTrackSize.x = Scale(900);
-        info->ptMinTrackSize.y = Scale(660);
+        info->ptMinTrackSize.x = Scale(1000);
+        info->ptMinTrackSize.y = Scale(740);
         return 0;
     }
 
@@ -935,6 +1065,9 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
             return 0;
         }
         switch (id) {
+        case kIdTemp:
+            StartJob(app::Mode::Temp);
+            return 0;
         case kIdSpoof:
             StartJob(app::Mode::Spoof);
             return 0;
@@ -975,12 +1108,16 @@ LRESULT CALLBACK WindowProc(HWND window, UINT message, WPARAM wparam, LPARAM lpa
             }
             return 0;
         case kIdElevate: {
-            if (util::RelaunchElevatedDetached(L"")) {
+            const DWORD before = CountSelfProcesses();
+            SetStatus(L"Waiting for the elevated copy", kWarn);
+            if (util::RelaunchElevatedDetached(L"") && WaitForElevatedChild(before)) {
                 DestroyWindow(window);
             } else {
-                MessageBoxW(window, L"Elevation was cancelled or refused.", kWindowTitle,
-                            MB_ICONWARNING | MB_OK);
-                SetStatus(L"Not elevated", kErr);
+                MessageBoxW(window,
+                            L"The elevated copy did not start. Nothing was changed; "
+                            L"try again or launch hwidspoof.exe as administrator.",
+                            kWindowTitle, MB_ICONWARNING | MB_OK);
+                SetStatus(L"Not elevated - actions disabled", kErr);
             }
             return 0;
         }
@@ -1075,19 +1212,17 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR commandLine, i
 
     /*
      * Elevation is not fatal. Try the relaunch once; if the prompt is
-     * cancelled, build the window read-only with a restart button instead of
-     * vanishing, which is what a failed UAC used to look like.
+     * cancelled or the child never appears, build the window read-only with a
+     * restart button instead of vanishing, which is what a failed UAC used to
+     * look like.
      */
     g_elevated = util::IsElevated();
     if (!g_elevated) {
-        if (!util::RelaunchElevatedDetached(L"")) {
-            MessageBoxW(nullptr,
-                        L"Administrator rights are required. Right-click hwidspoof.exe and choose "
-                        L"Run as administrator.",
-                        kWindowTitle, MB_ICONWARNING | MB_OK);
-            return 1;
+        const DWORD before = CountSelfProcesses();
+        if (util::RelaunchElevatedDetached(L"") && WaitForElevatedChild(before)) {
+            return 0;
         }
-        return 0;
+        g_handoffMissed = true;
     }
 
     WNDCLASSEXW windowClass{};
@@ -1109,7 +1244,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR commandLine, i
         return 1;
     }
 
-    RECT rect{0, 0, Scale(900), Scale(640)};
+    RECT rect{0, 0, Scale(1000), Scale(740)};
     AdjustWindowRect(&rect, WS_OVERLAPPEDWINDOW, FALSE);
     const HWND window = CreateWindowExW(
         0, kWindowClass, kWindowTitle,
