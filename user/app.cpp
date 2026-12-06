@@ -292,9 +292,10 @@ void FillVolumeLocations(HWID_CONFIG& config)
     }
 
     for (ULONG index = 0; index < HWID_MAX_VOLUMES; ++index) {
-        wchar_t root[8];
-        swprintf_s(root, L"%c:\\", static_cast<wchar_t>(L'A' + index));
+        wchar_t root[16];
+        swprintf_s(root, L"\\\\.\\%c:", static_cast<wchar_t>(L'A' + index));
 
+        /* The volume device, not the directory: "C:\" needs backup semantics. */
         HANDLE volume = CreateFileW(root, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                                    OPEN_EXISTING, 0, nullptr);
         if (volume == INVALID_HANDLE_VALUE) {
@@ -530,6 +531,8 @@ int DoStatus(const Options& options)
     util::Logf(util::Level::Info, L"  smbios reapplies   %lu (boot self-repair)", status.SmbiosReapplies);
     util::Logf(util::Level::Info, L"  self-repair passes %lu", status.BootRuns);
     util::Logf(util::Level::Info, L"  boot sectors       %lu patched", status.BootSectorsPatched);
+    util::Logf(util::Level::Info, L"  firmware originals %lu bytes, build status 0x%08lX",
+               status.SmbiosOriginBytes, static_cast<unsigned long>(status.SmbiosBuildStatus));
     return 0;
 }
 
@@ -845,6 +848,23 @@ int DoSpoof(const Options& options)
 
     if (driverReady) {
         util::Log(util::Level::Step, L"Driver configuration");
+        /*
+         * Hand over the firmware originals first: the driver cannot rebuild the
+         * table without them, and on an early-load boot the mssmbios read is
+         * not guaranteed to have happened yet.
+         */
+        std::vector<uint8_t> firmwareOriginals;
+        std::wstring originalsError;
+        if (options.dryRun) {
+            util::Log(util::Level::Info, L"  dry-run: would send firmware originals");
+        } else if (!smbios::ReadOriginals(firmwareOriginals, originalsError)) {
+            util::Logf(util::Level::Info, L"  firmware originals: %ls", originalsError.c_str());
+        } else if (!client.SetSmbiosOrigin(firmwareOriginals, error)) {
+            util::Logf(util::Level::Warn, L"  %ls", error.c_str());
+        } else {
+            util::Logf(util::Level::Info, L"  firmware originals sent (%zu bytes)",
+                       firmwareOriginals.size());
+        }
         if (options.dryRun) {
             util::Logf(util::Level::Info, L"  dry-run: would send %zu bytes, flags 0x%08lX",
                        sizeof(config), config.Flags);

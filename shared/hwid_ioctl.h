@@ -48,6 +48,14 @@
     CTL_CODE(HWID_DEVICE_TYPE, 0x801, METHOD_BUFFERED, FILE_READ_DATA)
 #define HWID_IOCTL_CLEAR_CONFIG \
     CTL_CODE(HWID_DEVICE_TYPE, 0x802, METHOD_BUFFERED, FILE_WRITE_DATA)
+/*
+ * Hands the driver the machine's firmware table. The driver also tries to read
+ * it from mssmbios at boot, but that read can fail depending on load order, and
+ * without the original bytes it cannot rebuild the table after mssmbios
+ * republishes it. User mode always has them.
+ */
+#define HWID_IOCTL_SET_SMBIOS_ORIGIN \
+    CTL_CODE(HWID_DEVICE_TYPE, 0x803, METHOD_BUFFERED, FILE_READ_DATA | FILE_WRITE_DATA)
 
 /*
  * DiskSerial[n] applies to physical disk n.
@@ -129,6 +137,8 @@ typedef struct _HWID_STATUS {
     ULONG SmbiosReapplies;
     ULONG BootRuns;
     ULONG BootSectorsPatched;
+    ULONG SmbiosOriginBytes;
+    LONG SmbiosBuildStatus;
 } HWID_STATUS, *PHWID_STATUS;
 
 #endif /* HWID_IOCTL_H */

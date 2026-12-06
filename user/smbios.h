@@ -56,6 +56,10 @@ State Inspect(const Identity* identity);
 
 std::wstring OriginalsPath();
 
+// Raw firmware table captured on this machine. Fails when none was captured,
+// which is the normal state on a machine this tool has never touched.
+bool ReadOriginals(std::vector<uint8_t>& table, std::wstring& error);
+
 /*
  * Boot reapply without a driver: a SYSTEM ONSTART scheduled task that runs
  * "hwidspoof --reapply --no-driver --no-network". Perma mode uses it so the

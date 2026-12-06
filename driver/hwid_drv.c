@@ -121,6 +121,7 @@ static PETHREAD g_AutoThread;
 static volatile LONG g_BootRuns;
 static volatile LONG g_SmbiosReapplies;
 static volatile LONG g_BootSectorsPatched;
+static volatile LONG g_SmbiosBuildStatus;
 
 /* Query counters, reported through HWID_IOCTL_GET_STATUS. */
 static volatile LONG g_VolumeQueries;
@@ -1650,7 +1651,8 @@ static VOID HwidAutoWorker(_In_ PVOID Context)
             if (Snapshot != NULL) {
                 HwidCopyConfigOut(Snapshot);
                 if ((Snapshot->Flags & HWID_CFG_SMBIOS) != 0) {
-                    if (NT_SUCCESS(HwidBuildSmbiosImage(Snapshot))) {
+                    g_SmbiosBuildStatus = HwidBuildSmbiosImage(Snapshot);
+                    if (NT_SUCCESS(g_SmbiosBuildStatus)) {
                         (VOID)InterlockedIncrement(&g_SmbiosReapplies);
                     }
                     (VOID)HwidWriteHardwareBios(Snapshot);
@@ -1757,6 +1759,8 @@ static NTSTATUS HwidGetStatus(_Out_ PHWID_STATUS StatusReport)
     StatusReport->SmbiosReapplies = (ULONG)g_SmbiosReapplies;
     StatusReport->BootRuns = (ULONG)g_BootRuns;
     StatusReport->BootSectorsPatched = (ULONG)g_BootSectorsPatched;
+    StatusReport->SmbiosOriginBytes = g_OriginalSmbiosLength;
+    StatusReport->SmbiosBuildStatus = g_SmbiosBuildStatus;
 
     KeAcquireSpinLock(&g_ConfigLock, &OldIrql);
     StatusReport->ConfigVersion = g_Config.Version;
@@ -1790,6 +1794,37 @@ static VOID HwidDropPatchedSmbios(_In_ BOOLEAN RestoreOriginal)
     if (Old != NULL) {
         ExFreePoolWithTag(Old, HWID_TAG);
     }
+}
+
+/*
+ * Firmware originals arrive from user mode. The rebuild has to start from the
+ * machine's real table, and a driver that cannot read mssmbios (load order) or
+ * was applied to an already-spoofed value has no usable copy of it.
+ */
+static NTSTATUS HwidSetSmbiosOrigin(_In_reads_bytes_(Length) const UCHAR *Table, ULONG Length)
+{
+    PUCHAR Copy;
+    PUCHAR Old;
+
+    if (Table == NULL || Length < 16 || Length > HWID_SMBIOS_MAX) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    Copy = ExAllocatePool2(POOL_FLAG_PAGED, Length, HWID_TAG);
+    if (Copy == NULL) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    RtlCopyMemory(Copy, Table, Length);
+
+    ExAcquireResourceExclusiveLite(&g_SmbiosLock, TRUE);
+    Old = g_OriginalSmbios;
+    g_OriginalSmbios = Copy;
+    g_OriginalSmbiosLength = Length;
+    ExReleaseResourceLite(&g_SmbiosLock);
+
+    if (Old != NULL) {
+        ExFreePoolWithTag(Old, HWID_TAG);
+    }
+    return STATUS_SUCCESS;
 }
 
 static NTSTATUS HwidSetConfig(_In_reads_bytes_(InputLength) const HWID_CONFIG *NewConfig, ULONG InputLength)
@@ -1859,7 +1894,7 @@ static NTSTATUS HwidSetConfig(_In_reads_bytes_(InputLength) const HWID_CONFIG *N
         const BOOLEAN applySmbios = (Local->Flags & HWID_CFG_SMBIOS) != 0;
         HwidDropPatchedSmbios(applySmbios ? FALSE : TRUE);
         if (applySmbios) {
-            (VOID)HwidBuildSmbiosImage(Local);
+            g_SmbiosBuildStatus = HwidBuildSmbiosImage(Local);
             (VOID)HwidWriteHardwareBios(Local);
         }
     }
@@ -1895,6 +1930,10 @@ static NTSTATUS HwidDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Ir
     switch (Code) {
     case HWID_IOCTL_SET_CONFIG:
         Status = HwidSetConfig((const HWID_CONFIG *)Buffer, InputLength);
+        break;
+
+    case HWID_IOCTL_SET_SMBIOS_ORIGIN:
+        Status = HwidSetSmbiosOrigin((const UCHAR *)Buffer, InputLength);
         break;
 
     case HWID_IOCTL_GET_STATUS:

@@ -501,6 +501,27 @@ bool DriverClient::SetConfig(const HWID_CONFIG& config, std::wstring& error)
     return true;
 }
 
+bool DriverClient::SetSmbiosOrigin(const std::vector<uint8_t>& table, std::wstring& error)
+{
+    if (!IsOpen()) {
+        error = L"Driver device is not open";
+        return false;
+    }
+    if (table.empty()) {
+        error = L"No firmware table to send";
+        return false;
+    }
+    DWORD returned = 0;
+    if (!DeviceIoControl(device_, HWID_IOCTL_SET_SMBIOS_ORIGIN,
+                         const_cast<uint8_t*>(table.data()), static_cast<DWORD>(table.size()),
+                         nullptr, 0, &returned, nullptr)) {
+        error = L"SET_SMBIOS_ORIGIN failed: " + util::FormatWin32Error(GetLastError());
+        return false;
+    }
+    error.clear();
+    return true;
+}
+
 bool DriverClient::GetStatus(HWID_STATUS& status, std::wstring& error)
 {
     if (!IsOpen()) {

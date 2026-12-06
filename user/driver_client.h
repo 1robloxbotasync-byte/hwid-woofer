@@ -5,6 +5,7 @@
 #include "../shared/hwid_ioctl.h"
 
 #include <string>
+#include <vector>
 
 class DriverClient {
 public:
@@ -33,6 +34,10 @@ public:
     bool IsOpen() const { return device_ != INVALID_HANDLE_VALUE; }
 
     bool SetConfig(const HWID_CONFIG& config, std::wstring& error);
+    /* The firmware table the driver rebuilds from. Must arrive before SetConfig
+       or the driver has nothing to rebuild on a boot where mssmbios published
+       after it loaded. */
+    bool SetSmbiosOrigin(const std::vector<uint8_t>& table, std::wstring& error);
     bool GetStatus(HWID_STATUS& status, std::wstring& error);
     bool Clear(std::wstring& error);
 

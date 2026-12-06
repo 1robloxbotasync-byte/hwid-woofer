@@ -496,6 +496,21 @@ std::wstring OriginalsPath()
     return util::JoinPath(util::ExeDirectory(), L"smbios_orig.bin");
 }
 
+bool ReadOriginals(std::vector<uint8_t>& table, std::wstring& error)
+{
+    Originals originals;
+    bool present = false;
+    if (!LoadOriginals(originals, present, error)) {
+        return false;
+    }
+    if (!present) {
+        error = L"no captured SMBIOS originals on this machine";
+        return false;
+    }
+    table = originals.bytes;
+    return true;
+}
+
 bool Apply(const Identity& identity, bool dryRun, Result& result, std::wstring& error)
 {
     result = Result{};
