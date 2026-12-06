@@ -533,3 +533,31 @@ If a third-party engine flags it and Microsoft does not, submit that hash to the
 engine directly — every vendor has a false-positive form and they act on
 specific hashes, not on arguments.
 
+
+---
+
+# ROB RUN external (`robrun/`)
+
+Separate tool, same box. External overlay for **ROB RUN** (Steam 4262460,
+Unity 6 IL2CPP, EAC/EOS): ESP, aim assist, triggerbot, radar, kernel-backed
+reads, an injected IL2CPP class probe, and a self-updating launcher.
+
+| Piece | What it does |
+|---|---|
+| `robrun/src/overlay.cpp` | DX11 layered window, ImGui menu, ESP + radar draw |
+| `robrun/src/engine.cpp` | pointer-chain resolver, entity walk, world-to-screen |
+| `robrun/src/driver.cpp` | kernel read/write/alloc/thread backend over IOCTLs |
+| `robrun/driver/robrun_driver.c` | WDM driver, `ZwMapViewOfSection`, METHOD_BUFFERED |
+| `robrun/internal/probe.cpp` | injected DLL, resolves IL2CPP classes by name, writes `probe_out.txt` |
+| `robrun/src/updater.cpp` | manifest check, SHA-256 verify, self-replace, relaunch |
+| `robrun/tools/publish.ps1` | stamp version, build, hash, emit `manifest.json` |
+
+Build:
+
+    cd robrun
+    cmake -B build_cpp -A x64
+    cmake --build build_cpp --config Release
+
+The offsets in `robrun/config.ini` are per game build and are filled from
+`probe_out.txt` after injecting the probe; the shell, driver, injector and
+updater are complete and compile clean.

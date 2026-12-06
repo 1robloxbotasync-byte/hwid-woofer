@@ -1,0 +1,22 @@
+# build output
+build_cpp/
+build/
+release/
+*.obj
+*.lib
+*.exp
+*.pdb
+*.ilk
+*.sys
+*.new
+update.bat
+
+# game dumps (large, regenerated locally)
+dump/
+probe_out.txt
+*.cs.bak
+
+# vendored tools
+tools/il2cppdumper/
+tools/Il2cppDumper_v39/
+tools/*.zip
