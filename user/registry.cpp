@@ -579,12 +579,24 @@ bool RegistrySpoofer::ApplyDisplayEdid(const Identity& identity, bool dryRun)
     }
 
     size_t patched = 0;
+    /*
+     * The index for the derived serial must count every blob that exists, not
+     * only the ones that end up written: Verify numbers them that way, and a
+     * skipping counter made the two sides disagree about which monitor was
+     * which.
+     */
+    size_t seen = 0;
+    size_t instancesSeen = 0;
     for (const std::wstring& monitor : monitors) {
         std::vector<std::wstring> instances;
         if (!EnumChildKeys(root + L"\\" + monitor, instances, error)) {
+            if (util::Verbose() && !error.empty()) {
+                util::Logf(util::Level::Warn, L"  %ls", error.c_str());
+            }
             continue;
         }
         for (const std::wstring& instance : instances) {
+            instancesSeen++;
             const std::wstring key =
                 root + L"\\" + monitor + L"\\" + instance + L"\\Device Parameters";
             DWORD type = 0;
@@ -592,10 +604,14 @@ bool RegistrySpoofer::ApplyDisplayEdid(const Identity& identity, bool dryRun)
             bool present = false;
             if (!ReadRawValue(key, L"EDID", type, edid, present, error) || !present ||
                 type != REG_BINARY || edid.size() < 128) {
+                if (util::Verbose() && !error.empty()) {
+                    util::Logf(util::Level::Warn, L"  %ls", error.c_str());
+                }
                 continue;
             }
 
-            const uint32_t serial = DeriveEdidSerial(identity.seed, monitor, patched);
+            const uint32_t serial = DeriveEdidSerial(identity.seed, monitor, seen);
+            seen++;
             if (edid[12] == static_cast<uint8_t>(serial) &&
                 edid[13] == static_cast<uint8_t>(serial >> 8) &&
                 edid[14] == static_cast<uint8_t>(serial >> 16) &&
@@ -623,6 +639,11 @@ bool RegistrySpoofer::ApplyDisplayEdid(const Identity& identity, bool dryRun)
         }
     }
 
+    if (util::Verbose()) {
+        util::Logf(util::Level::Info,
+                   L"  edid scan: %zu family, %zu instance, %zu blob, %zu patched",
+                   monitors.size(), instancesSeen, seen, patched);
+    }
     if (patched == 0) {
         util::Log(util::Level::Info, L"  no monitor EDID to change");
     }

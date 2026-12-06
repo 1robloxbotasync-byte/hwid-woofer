@@ -373,6 +373,17 @@ Double-click `hwidspoof.exe`. It asks for admin up front, then gives you:
 | Button | Does |
 |---|---|
 | Reapply | push the stored profile again |
+
+`--status` also reports the filter's own counters — `volume queries N seen, N
+patched, N deferred, N skipped` and the same for disk queries. A seen count of
+zero on a machine that calls `GetVolumeInformation` means the filter is not in
+that volume's stack; a non-zero skipped count means the patch ran but had no
+safe buffer to write. It is the difference between a coverage bug and a timing
+bug, and it is the first line to read when a serial still comes back real.
+
+Re-installing over a running driver replaces the image without a reboot: the
+service is stopped, the `.sys` is copied and started again. A driver that was
+already loaded at boot used to make every copy fail with "in use".
 | Verify | read every surface back and compare to the profile |
 | Status | boot policy, SMBIOS table state, boot task, driver filters, persisted flag |
 | Reverse spoof | put the real values back, log them masked, keep the service |

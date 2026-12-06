@@ -39,6 +39,51 @@ std::wstring InstalledDriverPath()
     return std::wstring(systemDir) + L"\\drivers\\" + HWID_DRIVER_FILE;
 }
 
+/*
+ * Stops a running instance so its image can be replaced. A driver that will
+ * not stop is not an error worth failing the whole apply over: the copy fails
+ * again and the caller reports that, which is the accurate message.
+ */
+bool StopForReplace(const std::wstring& installedPath, std::wstring& error)
+{
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+    if (scm == nullptr) {
+        error = L"OpenSCManager failed: " + util::FormatWin32Error(GetLastError());
+        return false;
+    }
+    SC_HANDLE service = OpenServiceW(scm, kServiceName, SERVICE_STOP | SERVICE_QUERY_STATUS);
+    if (service == nullptr) {
+        CloseServiceHandle(scm);
+        /* Not installed yet: nothing is holding the file. */
+        return true;
+    }
+
+    SERVICE_STATUS status{};
+    (void)ControlService(service, SERVICE_CONTROL_STOP, &status);
+    for (int attempt = 0; attempt < 40; attempt++) {
+        SERVICE_STATUS_PROCESS processStatus{};
+        DWORD needed = 0;
+        if (!QueryServiceStatusEx(service, SC_STATUS_PROCESS_INFO,
+                                  reinterpret_cast<LPBYTE>(&processStatus),
+                                  sizeof(processStatus), &needed)) {
+            break;
+        }
+        if (processStatus.dwCurrentState == SERVICE_STOPPED) {
+            break;
+        }
+        Sleep(100);
+    }
+    CloseServiceHandle(service);
+    CloseServiceHandle(scm);
+
+    if (!util::FileExists(installedPath)) {
+        error = L"The installed driver image disappeared while stopping the service";
+        return false;
+    }
+    error.clear();
+    return true;
+}
+
 bool StartServiceHandle(SC_HANDLE service, DWORD& errorCode)
 {
     if (StartServiceW(service, 0, nullptr)) {
@@ -102,9 +147,28 @@ bool DriverClient::InstallAndStart(const std::wstring& driverPath, DWORD startTy
     const bool copied = _wcsicmp(installedPath.c_str(), driverPath.c_str()) != 0;
     if (copied) {
         if (!CopyFileW(driverPath.c_str(), installedPath.c_str(), FALSE)) {
-            error = L"Cannot copy the driver to " + installedPath + L": " +
-                    util::FormatWin32Error(GetLastError());
-            return false;
+            const DWORD copyError = GetLastError();
+            /*
+             * A loaded image cannot be overwritten. Updating an installed
+             * driver therefore means stopping the service, replacing the
+             * file and starting it again - otherwise every refresh of the
+             * .sys fails with "in use" and the machine keeps running the old
+             * build until the next boot.
+             */
+            if (copyError != ERROR_SHARING_VIOLATION && copyError != ERROR_ACCESS_DENIED &&
+                copyError != ERROR_USER_MAPPED_FILE) {
+                error = L"Cannot copy the driver to " + installedPath + L": " +
+                        util::FormatWin32Error(copyError);
+                return false;
+            }
+            if (!StopForReplace(installedPath, error)) {
+                return false;
+            }
+            if (!CopyFileW(driverPath.c_str(), installedPath.c_str(), FALSE)) {
+                error = L"Cannot copy the driver to " + installedPath + L": " +
+                        util::FormatWin32Error(GetLastError());
+                return false;
+            }
         }
     }
 

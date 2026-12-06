@@ -101,6 +101,16 @@ typedef struct _HWID_STATUS {
     ULONG SmbiosBytes;
     ULONG SmbiosFieldsPatched;
     ULONG Persisted;
+
+    /* Diagnostics: how many volume-serial queries the filter saw, and what
+       happened to them. A count of 0 means the filter never saw the query at
+       all, which is a different bug from patching one that was seen. */
+    ULONG VolumeQueries;
+    ULONG VolumePatched;
+    ULONG VolumeDeferred;
+    ULONG VolumeSkipped;
+    ULONG DiskQueries;
+    ULONG DiskPatched;
 } HWID_STATUS, *PHWID_STATUS;
 
 #endif /* HWID_IOCTL_H */

@@ -92,6 +92,23 @@ static BOOLEAN g_SmbiosApplied;
 static UNICODE_STRING g_ServiceKeyPath;
 static BOOLEAN g_Persisted;
 
+/*
+ * What has been attached already. HwidAttachAll runs at boot and again on
+ * every SET_CONFIG, and a second attach to the same device would stack a
+ * second filter over the first, so each target is attached once.
+ */
+static BOOLEAN g_DiskAttached[HWID_MAX_DISKS];
+static BOOLEAN g_PartAttached[HWID_MAX_DISKS];
+static BOOLEAN g_VolumeAttached[HWID_MAX_VOLUMES];
+
+/* Query counters, reported through HWID_IOCTL_GET_STATUS. */
+static volatile LONG g_VolumeQueries;
+static volatile LONG g_VolumePatched;
+static volatile LONG g_VolumeDeferred;
+static volatile LONG g_VolumeSkipped;
+static volatile LONG g_DiskQueries;
+static volatile LONG g_DiskPatched;
+
 static NTSTATUS HwidWriteSmbiosValue(_In_reads_bytes_(Length) PVOID Data, ULONG Length);
 static VOID HwidDropPatchedSmbios(_In_ BOOLEAN RestoreOriginal);
 static NTSTATUS HwidSavePersistedConfig(VOID);
@@ -880,7 +897,7 @@ static VOID HwidWriteAtaString(_Out_writes_(DestLength) UCHAR *Dest, ULONG DestL
     }
 }
 
-static VOID HwidPatchStorageDescriptor(_In_ PIRP Irp, _In_ PHWID_PATCH_CONTEXT Context)
+static BOOLEAN HwidPatchStorageDescriptor(_In_ PIRP Irp, _In_ PHWID_PATCH_CONTEXT Context)
 {
     PIO_STACK_LOCATION Stack = IoGetCurrentIrpStackLocation(Irp);
     ULONG OutputLength = Stack->Parameters.DeviceIoControl.OutputBufferLength;
@@ -889,25 +906,26 @@ static VOID HwidPatchStorageDescriptor(_In_ PIRP Irp, _In_ PHWID_PATCH_CONTEXT C
     ULONG Space;
 
     if (Irp->AssociatedIrp.SystemBuffer == NULL || OutputLength < sizeof(STORAGE_DEVICE_DESCRIPTOR)) {
-        return;
+        return FALSE;
     }
     Descriptor = (PSTORAGE_DEVICE_DESCRIPTOR)Irp->AssociatedIrp.SystemBuffer;
     if ((size_t)Descriptor->Size <
         FIELD_OFFSET(STORAGE_DEVICE_DESCRIPTOR, RawDeviceProperties)) {
-        return;
+        return FALSE;
     }
     Offset = Descriptor->SerialNumberOffset;
     if (Offset == 0 || Offset >= OutputLength) {
-        return;
+        return FALSE;
     }
     Space = OutputLength - Offset;
     if (Space < 2) {
-        return;
+        return FALSE;
     }
     if (HwidStringEmpty(Context->Serial)) {
-        return;
+        return FALSE;
     }
     (VOID)RtlStringCchCopyNA((PCHAR)Descriptor + Offset, Space, Context->Serial, Space - 1);
+    return TRUE;
 }
 
 static VOID HwidPatchSmartIdentify(_In_ PIRP Irp, _In_ PHWID_PATCH_CONTEXT Context)
@@ -950,52 +968,69 @@ static VOID HwidPatchAtaIdentify(_In_ PIRP Irp, _In_ PHWID_PATCH_CONTEXT Context
     HwidWriteAtaString((PUCHAR)Irp->AssociatedIrp.SystemBuffer + Offset + 20, 20, Context->Serial);
 }
 
-static VOID HwidPatchVolumeInformation(_In_ PIRP Irp, _In_ PHWID_PATCH_CONTEXT Context)
+/*
+ * Writes the serial into a completed volume query. IRP_MJ_QUERY_VOLUME_INFORMATION
+ * is METHOD_NEITHER, so the result is in the caller's buffer, never in
+ * SystemBuffer, and touching that address is only legal at PASSIVE_LEVEL.
+ * Returns FALSE when there is nothing safe to write.
+ */
+static BOOLEAN HwidWriteVolumeSerial(_In_ PIRP Irp, _In_ ULONG Serial)
 {
-    PIO_STACK_LOCATION Stack = IoGetCurrentIrpStackLocation(Irp);
-    PFILE_FS_VOLUME_INFORMATION Info;
-
-    if (!NT_SUCCESS(Irp->IoStatus.Status) && Irp->IoStatus.Status != STATUS_BUFFER_OVERFLOW) {
-        return;
-    }
-    if (Stack->Parameters.QueryVolume.FsInformationClass != FileFsVolumeInformation) {
-        return;
-    }
-    if (Irp->IoStatus.Information < sizeof(FILE_FS_VOLUME_INFORMATION)) {
-        return;
-    }
-
-    /*
-     * IRP_MJ_QUERY_VOLUME_INFORMATION is METHOD_NEITHER: the result never
-     * lands in SystemBuffer, it goes to the caller's own buffer. Patching it
-     * means writing that address, which is only legal at PASSIVE_LEVEL, so a
-     * completion that arrives raised leaves the value alone instead of
-     * risking the machine.
-     */
-    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
-        return;
-    }
+    PFILE_FS_VOLUME_INFORMATION Info = NULL;
 
     if (Irp->MdlAddress != NULL) {
         Info = (PFILE_FS_VOLUME_INFORMATION)MmGetSystemAddressForMdlSafe(
             Irp->MdlAddress, NormalPagePriority);
+        if (Info == NULL) {
+            return FALSE;
+        }
     } else if (Irp->UserBuffer != NULL) {
         if (Irp->RequestorMode == UserMode) {
             __try {
                 ProbeForWrite(Irp->UserBuffer, sizeof(FILE_FS_VOLUME_INFORMATION), sizeof(ULONG));
             } __except (EXCEPTION_EXECUTE_HANDLER) {
-                return;
+                return FALSE;
             }
         }
         Info = (PFILE_FS_VOLUME_INFORMATION)Irp->UserBuffer;
     } else {
-        return;
+        return FALSE;
     }
 
-    if (Info == NULL) {
-        return;
+    Info->VolumeSerialNumber = Serial;
+    return TRUE;
+}
+
+typedef struct _HWID_VOLUME_JOB {
+    PIRP Irp;
+    ULONG Serial;
+    PIO_WORKITEM WorkItem;
+} HWID_VOLUME_JOB, *PHWID_VOLUME_JOB;
+
+/*
+ * A volume query can complete at raised IRQL, where writing the caller's
+ * buffer is a bugcheck. The IRP is held instead (completion returns
+ * STATUS_MORE_PROCESSING_REQUIRED) and finished from a passive work item.
+ */
+static IO_WORKITEM_ROUTINE HwidVolumePatchWorker;
+
+static VOID HwidVolumePatchWorker(_In_ PDEVICE_OBJECT DeviceObject, _In_ PVOID Context)
+{
+    PHWID_VOLUME_JOB Job = (PHWID_VOLUME_JOB)Context;
+    PIRP Irp;
+
+    UNREFERENCED_PARAMETER(DeviceObject);
+
+    Irp = Job->Irp;
+    if (HwidWriteVolumeSerial(Irp, Job->Serial)) {
+        (VOID)InterlockedIncrement(&g_VolumePatched);
+    } else {
+        (VOID)InterlockedIncrement(&g_VolumeSkipped);
     }
-    Info->VolumeSerialNumber = Context->VolumeSerial;
+
+    IoFreeWorkItem(Job->WorkItem);
+    ExFreePoolWithTag(Job, HWID_TAG);
+    IoCompleteRequest(Irp, IO_NO_INCREMENT);
 }
 
 static NTSTATUS HwidPatchCompletion(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp, _In_ PVOID Context)
@@ -1004,21 +1039,55 @@ static NTSTATUS HwidPatchCompletion(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP 
 
     UNREFERENCED_PARAMETER(DeviceObject);
 
-    switch (Patch->Type) {
-    case HwidPatchKindStorage:
-        HwidPatchStorageDescriptor(Irp, Patch);
-        break;
-    case HwidPatchKindSmart:
-        HwidPatchSmartIdentify(Irp, Patch);
-        break;
-    case HwidPatchKindAta:
-        HwidPatchAtaIdentify(Irp, Patch);
-        break;
-    case HwidPatchKindVolume:
-        HwidPatchVolumeInformation(Irp, Patch);
-        break;
-    default:
-        break;
+    if (Patch->Type == HwidPatchKindVolume) {
+        if ((NT_SUCCESS(Irp->IoStatus.Status) ||
+             Irp->IoStatus.Status == STATUS_BUFFER_OVERFLOW) &&
+            Irp->IoStatus.Information >= sizeof(FILE_FS_VOLUME_INFORMATION)) {
+            if (KeGetCurrentIrql() == PASSIVE_LEVEL) {
+                if (HwidWriteVolumeSerial(Irp, Patch->VolumeSerial)) {
+                    (VOID)InterlockedIncrement(&g_VolumePatched);
+                } else {
+                    (VOID)InterlockedIncrement(&g_VolumeSkipped);
+                }
+            } else if (g_ControlDevice != NULL) {
+                PHWID_VOLUME_JOB Job =
+                    ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*Job), HWID_TAG);
+                if (Job != NULL) {
+                    Job->WorkItem = IoAllocateWorkItem(g_ControlDevice);
+                    if (Job->WorkItem != NULL) {
+                        Job->Irp = Irp;
+                        Job->Serial = Patch->VolumeSerial;
+                        IoQueueWorkItem(Job->WorkItem, HwidVolumePatchWorker, DelayedWorkQueue,
+                                        Job);
+                        (VOID)InterlockedIncrement(&g_VolumeDeferred);
+                        ExFreePoolWithTag(Patch, HWID_TAG);
+                        return STATUS_MORE_PROCESSING_REQUIRED;
+                    }
+                    ExFreePoolWithTag(Job, HWID_TAG);
+                }
+                (VOID)InterlockedIncrement(&g_VolumeSkipped);
+            } else {
+                (VOID)InterlockedIncrement(&g_VolumeSkipped);
+            }
+        } else {
+            (VOID)InterlockedIncrement(&g_VolumeSkipped);
+        }
+    } else {
+        switch (Patch->Type) {
+        case HwidPatchKindStorage:
+            if (HwidPatchStorageDescriptor(Irp, Patch)) {
+                (VOID)InterlockedIncrement(&g_DiskPatched);
+            }
+            break;
+        case HwidPatchKindSmart:
+            HwidPatchSmartIdentify(Irp, Patch);
+            break;
+        case HwidPatchKindAta:
+            HwidPatchAtaIdentify(Irp, Patch);
+            break;
+        default:
+            break;
+        }
     }
 
     ExFreePoolWithTag(Patch, HWID_TAG);
@@ -1057,6 +1126,7 @@ static NTSTATUS HwidSpoofStorageQuery(_In_ PHWID_FILTER Filter, _In_ PIRP Irp)
     if (Filter->DiskNumber >= HWID_MAX_DISKS) {
         return HwidPassThrough(Filter->Self, Irp);
     }
+    (VOID)InterlockedIncrement(&g_DiskQueries);
     if (Stack->Parameters.DeviceIoControl.InputBufferLength < sizeof(STORAGE_PROPERTY_QUERY) ||
         Irp->AssociatedIrp.SystemBuffer == NULL) {
         return HwidPassThrough(Filter->Self, Irp);
@@ -1156,6 +1226,7 @@ static NTSTATUS HwidSpoofVolumeQuery(_In_ PHWID_FILTER Filter, _In_ PIRP Irp)
     PHWID_PATCH_CONTEXT Context;
     ULONG Serial = 0;
 
+    (VOID)InterlockedIncrement(&g_VolumeQueries);
     if (Stack->Parameters.QueryVolume.FsInformationClass != FileFsVolumeInformation) {
         return HwidPassThrough(Filter->Self, Irp);
     }
@@ -1290,19 +1361,38 @@ static NTSTATUS HwidAttachFilter(
     return STATUS_SUCCESS;
 }
 
+/*
+ * Attaches to every disk and volume that exists right now. Called once from
+ * DriverEntry and again from SET_CONFIG: a USB disk that arrives after boot
+ * has nothing to attach to at load time, and without the second pass its
+ * serial stays real for the whole session. Already-attached targets are
+ * skipped; a second filter stacked on the first would patch the same buffer
+ * twice and show up as two filters in the status report.
+ */
 static VOID HwidAttachAll(VOID)
 {
     WCHAR NameBuffer[128];
 
     for (ULONG Disk = 0; Disk < HWID_MAX_DISKS; Disk++) {
-        (VOID)RtlStringCchPrintfW(NameBuffer, RTL_NUMBER_OF(NameBuffer),
-                                  L"\\Device\\Harddisk%lu\\DR0", Disk);
-        (VOID)HwidAttachFilter(NameBuffer, HwidFilterDisk, Disk, 0);
-
-        for (ULONG Partition = 1; Partition <= HWID_MAX_PARTITIONS; Partition++) {
+        if (!g_DiskAttached[Disk]) {
             (VOID)RtlStringCchPrintfW(NameBuffer, RTL_NUMBER_OF(NameBuffer),
-                                      L"\\Device\\Harddisk%lu\\Partition%lu", Disk, Partition);
-            (VOID)HwidAttachFilter(NameBuffer, HwidFilterPartition, Disk, 0);
+                                      L"\\Device\\Harddisk%lu\\DR0", Disk);
+            if (NT_SUCCESS(HwidAttachFilter(NameBuffer, HwidFilterDisk, Disk, 0))) {
+                g_DiskAttached[Disk] = TRUE;
+            }
+        }
+        if (g_DiskAttached[Disk] && !g_PartAttached[Disk]) {
+            BOOLEAN any = FALSE;
+
+            for (ULONG Partition = 1; Partition <= HWID_MAX_PARTITIONS; Partition++) {
+                (VOID)RtlStringCchPrintfW(NameBuffer, RTL_NUMBER_OF(NameBuffer),
+                                          L"\\Device\\Harddisk%lu\\Partition%lu", Disk,
+                                          Partition);
+                if (NT_SUCCESS(HwidAttachFilter(NameBuffer, HwidFilterPartition, Disk, 0))) {
+                    any = TRUE;
+                }
+            }
+            g_PartAttached[Disk] = any;
         }
     }
 
@@ -1317,7 +1407,10 @@ static VOID HwidAttachAll(VOID)
         DriveBuffer[5] = L':';
         DriveBuffer[6] = L'\0';
 
-        (VOID)HwidAttachFilter(DriveBuffer, HwidFilterVolume, 0, Letter);
+        if (!g_VolumeAttached[Letter] &&
+            NT_SUCCESS(HwidAttachFilter(DriveBuffer, HwidFilterVolume, 0, Letter))) {
+            g_VolumeAttached[Letter] = TRUE;
+        }
     }
 }
 
@@ -1346,6 +1439,10 @@ static VOID HwidDetachAll(VOID)
         }
         ExFreePoolWithTag(Entry, HWID_TAG);
     }
+
+    RtlZeroMemory(g_DiskAttached, sizeof(g_DiskAttached));
+    RtlZeroMemory(g_PartAttached, sizeof(g_PartAttached));
+    RtlZeroMemory(g_VolumeAttached, sizeof(g_VolumeAttached));
 }
 
 /* ------------------------------------------------------------------ */
@@ -1396,6 +1493,12 @@ static NTSTATUS HwidGetStatus(_Out_ PHWID_STATUS StatusReport)
     ExReleaseResourceLite(&g_SmbiosLock);
 
     StatusReport->Persisted = g_Persisted ? 1 : 0;
+    StatusReport->VolumeQueries = (ULONG)g_VolumeQueries;
+    StatusReport->VolumePatched = (ULONG)g_VolumePatched;
+    StatusReport->VolumeDeferred = (ULONG)g_VolumeDeferred;
+    StatusReport->VolumeSkipped = (ULONG)g_VolumeSkipped;
+    StatusReport->DiskQueries = (ULONG)g_DiskQueries;
+    StatusReport->DiskPatched = (ULONG)g_DiskPatched;
 
     KeAcquireSpinLock(&g_ConfigLock, &OldIrql);
     StatusReport->ConfigVersion = g_Config.Version;
@@ -1510,6 +1613,11 @@ static NTSTATUS HwidSetConfig(_In_reads_bytes_(InputLength) const HWID_CONFIG *N
     }
 
     ExFreePoolWithTag(Local, HWID_TAG);
+
+    /* Pick up anything that appeared since the last pass (removable disks,
+       volumes mounted after boot). This runs at PASSIVE in IOCTL context. */
+    HwidAttachAll();
+
     return STATUS_SUCCESS;
 }
 

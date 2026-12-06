@@ -446,6 +446,11 @@ int DoStatus(const Options& options)
     util::Logf(util::Level::Info, L"  smbios bytes       %lu", status.SmbiosBytes);
     util::Logf(util::Level::Info, L"  smbios fields      %lu", status.SmbiosFieldsPatched);
     util::Logf(util::Level::Info, L"  persisted config   %lu", status.Persisted);
+    util::Logf(util::Level::Info, L"  volume queries     %lu seen, %lu patched, %lu deferred, %lu skipped",
+               status.VolumeQueries, status.VolumePatched, status.VolumeDeferred,
+               status.VolumeSkipped);
+    util::Logf(util::Level::Info, L"  disk queries       %lu seen, %lu patched", status.DiskQueries,
+               status.DiskPatched);
     return 0;
 }
 
