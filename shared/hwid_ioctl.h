@@ -168,6 +168,9 @@ typedef struct _HWID_STATUS {
     ULONG PhysSmbiosPatched;
     /* What the physical table walk found: entry point offset in the 64K BIOS
        area, the table it names, and the first bytes read from it. */
+    /* mssmbios filter: requests answered, and how many carried a table. */
+    ULONG SmbiosQueries;
+    ULONG SmbiosPatched;
     ULONG PhysAnchorOffset;
     ULONG PhysTableLength;
     ULONGLONG PhysTableAddress;

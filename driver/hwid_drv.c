@@ -180,6 +180,10 @@ static BOOLEAN HwidSmbiosMatches(VOID);
  */
 static PFLT_FILTER g_FltFilter;
 static PFLT_VOLUME g_FltVolumes[HWID_MAX_VOLUMES];
+static PDEVICE_OBJECT g_SmbiosFilter;
+static PDEVICE_OBJECT g_SmbiosLower;
+static volatile LONG g_SmbiosQueryCount;
+static volatile LONG g_SmbiosPatchCount;
 static volatile LONG g_FltStatus;
 static volatile LONG g_FltVolumesMapped;
 
@@ -2233,6 +2237,8 @@ static NTSTATUS HwidGetStatus(_Out_ PHWID_STATUS StatusReport)
     StatusReport->SmbiosBuildStatus = g_SmbiosBuildStatus;
     StatusReport->PhysSmbiosStatus = g_PhysSmbiosStatus;
     StatusReport->PhysSmbiosPatched = (ULONG)g_PhysSmbiosPatched;
+    StatusReport->SmbiosQueries = (ULONG)g_SmbiosQueryCount;
+    StatusReport->SmbiosPatched = (ULONG)g_SmbiosPatchCount;
     StatusReport->PhysAnchorOffset = (ULONG)g_PhysAnchorOffset;
     StatusReport->PhysTableLength = (ULONG)g_PhysTableLength;
     StatusReport->PhysTableAddress =
@@ -2782,10 +2788,78 @@ static NTSTATUS HwidControlDispatch(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP 
  * entry point routes by device. Without this split a storage IRP would land
  * on the IOCTL handler and a control IOCTL could be forwarded down a disk.
  */
+/*
+ * GetSystemFirmwareTable does not read firmware memory: it asks mssmbios,
+ * which copied the table into pool at boot. Replacing the physical table
+ * afterwards changes nothing for any reader, so the request is answered
+ * instead. The IOCTL number is undocumented and build-specific, so the check
+ * is on the payload: an SMBIOS table, with or without the 8-byte
+ * RawSMBIOSData header that GetSystemFirmwareTable puts in front of it.
+ */
+static NTSTATUS HwidSmbiosComplete(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp,
+                                   _In_opt_ PVOID Context)
+{
+    UNREFERENCED_PARAMETER(DeviceObject);
+    UNREFERENCED_PARAMETER(Context);
+
+    if (NT_SUCCESS(Irp->IoStatus.Status) && Irp->AssociatedIrp.SystemBuffer != NULL) {
+        PIO_STACK_LOCATION Stack = IoGetCurrentIrpStackLocation(Irp);
+        const ULONG OutputLength = Stack->Parameters.DeviceIoControl.OutputBufferLength;
+        PUCHAR Buffer = (PUCHAR)Irp->AssociatedIrp.SystemBuffer;
+        ULONG Offset = 0;
+
+        if (OutputLength >= 16 && Buffer[0] == 0x00 && Buffer[1] >= 0x12 && Buffer[1] <= 0x40) {
+            Offset = 0;
+        } else if (OutputLength >= 24 && Buffer[8] == 0x00 && Buffer[9] >= 0x12 &&
+                   Buffer[9] <= 0x40) {
+            Offset = 8;
+        } else {
+            return STATUS_SUCCESS;
+        }
+
+        (VOID)InterlockedIncrement(&g_SmbiosQueryCount);
+        ExAcquireResourceSharedLite(&g_SmbiosLock, TRUE);
+        if (g_ServedSmbios != NULL && g_ServedSmbiosLength >= 32 &&
+            Offset + g_ServedSmbiosLength <= OutputLength) {
+            RtlCopyMemory(Buffer + Offset, g_ServedSmbios, g_ServedSmbiosLength);
+            if (Offset >= 8) {
+                /* RawSMBIOSData carries the table length at offset 4. */
+                RtlCopyMemory(Buffer + 4, &g_ServedSmbiosLength, sizeof(ULONG));
+            }
+            Irp->IoStatus.Information = Offset + g_ServedSmbiosLength;
+            (VOID)InterlockedIncrement(&g_SmbiosPatchCount);
+        }
+        ExReleaseResourceLite(&g_SmbiosLock);
+    }
+
+    if (Irp->PendingReturned) {
+        IoMarkIrpPending(Irp);
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS HwidSmbiosDispatch(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
+{
+    UNREFERENCED_PARAMETER(DeviceObject);
+
+    if (g_SmbiosLower == NULL) {
+        Irp->IoStatus.Status = STATUS_DEVICE_NOT_READY;
+        Irp->IoStatus.Information = 0;
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return STATUS_DEVICE_NOT_READY;
+    }
+    IoCopyCurrentIrpStackLocationToNext(Irp);
+    IoSetCompletionRoutine(Irp, HwidSmbiosComplete, NULL, TRUE, TRUE, TRUE);
+    return IoCallDriver(g_SmbiosLower, Irp);
+}
+
 static NTSTATUS HwidDispatch(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp)
 {
     if (DeviceObject == g_ControlDevice) {
         return HwidControlDispatch(DeviceObject, Irp);
+    }
+    if (DeviceObject == g_SmbiosFilter) {
+        return HwidSmbiosDispatch(DeviceObject, Irp);
     }
     return HwidFilterDispatch(DeviceObject, Irp);
 }
@@ -2799,6 +2873,15 @@ static VOID HwidDriverUnload(_In_ PDRIVER_OBJECT DriverObject)
     UNICODE_STRING SymbolicLink;
 
     UNREFERENCED_PARAMETER(DriverObject);
+
+    if (g_SmbiosFilter != NULL) {
+        if (g_SmbiosLower != NULL) {
+            IoDetachDevice(g_SmbiosLower);
+            g_SmbiosLower = NULL;
+        }
+        IoDeleteDevice(g_SmbiosFilter);
+        g_SmbiosFilter = NULL;
+    }
 
     if (g_FltFilter != NULL) {
         FltUnregisterFilter(g_FltFilter);
@@ -2904,6 +2987,39 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING Regi
         IoDeleteDevice(g_ControlDevice);
         g_ControlDevice = NULL;
         return Status;
+    }
+
+    /*
+     * Layer on mssmbios as well: the physical-table patch only matters if it
+     * lands before mssmbios copies firmware, and this one works regardless of
+     * load order because it answers the request itself.
+     */
+    {
+        UNICODE_STRING SmbiosName;
+        PFILE_OBJECT SmbiosFile = NULL;
+        PDEVICE_OBJECT SmbiosTarget = NULL;
+        PDEVICE_OBJECT SmbiosDevice = NULL;
+        NTSTATUS SmbiosStatus;
+
+        RtlInitUnicodeString(&SmbiosName, L"\\Device\\Mssmbios");
+        SmbiosStatus = IoGetDeviceObjectPointer(&SmbiosName, FILE_READ_ATTRIBUTES, &SmbiosFile,
+                                                &SmbiosTarget);
+        if (NT_SUCCESS(SmbiosStatus)) {
+            SmbiosStatus = IoCreateDevice(DriverObject, 0, NULL, FILE_DEVICE_UNKNOWN,
+                                          FILE_DEVICE_SECURE_OPEN, FALSE, &SmbiosDevice);
+            if (NT_SUCCESS(SmbiosStatus)) {
+                SmbiosDevice->Flags |=
+                    SmbiosTarget->Flags & (DO_BUFFERED_IO | DO_DIRECT_IO | DO_POWER_PAGABLE);
+                g_SmbiosLower = IoAttachDeviceToDeviceStack(SmbiosDevice, SmbiosTarget);
+                if (g_SmbiosLower != NULL) {
+                    SmbiosDevice->Flags &= ~DO_DEVICE_INITIALIZING;
+                    g_SmbiosFilter = SmbiosDevice;
+                } else {
+                    IoDeleteDevice(SmbiosDevice);
+                }
+            }
+            ObDereferenceObject(SmbiosFile);
+        }
     }
 
     /*

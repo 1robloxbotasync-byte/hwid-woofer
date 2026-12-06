@@ -551,6 +551,9 @@ int DoStatus(const Options& options)
     util::Logf(util::Level::Info, L"  self-repair passes %lu", status.BootRuns);
     util::Logf(util::Level::Info, L"  boot sectors       %lu patched", status.BootSectorsPatched);
     util::Logf(util::Level::Info,
+               L"  mssmbios filter    %lu request(s), %lu answered with the table",
+               status.SmbiosQueries, status.SmbiosPatched);
+    util::Logf(util::Level::Info,
                L"  physical smbios    0x%08lX, %lu patch(es), anchor 0x%04lX, table 0x%llX "
                L"(%lu bytes, first 0x%08lX)",
                static_cast<unsigned long>(status.PhysSmbiosStatus), status.PhysSmbiosPatched,
