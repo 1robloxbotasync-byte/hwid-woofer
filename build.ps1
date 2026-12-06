@@ -432,19 +432,27 @@ if ($Package) {
     # Attestation rejects a package whose catalog is unsigned or whose files
     # are missing, and a .cab is the container the submission page expects.
     $ddf = Join-Path $packageDir 'package.ddf'
+    # makecab reads the directive file line by line and treats a file with
+    # only LF endings as a single line, which silently produces an empty
+    # cabinet, so the file is written with explicit CRLF.
+    $cabName = 'hwidspoof-driver-' + $version + '.cab'
     $lines = @(
-        '.Set CabinetNameTemplate=hwidspoof-driver-' + $version + '.cab',
-        '.Set DiskDirectoryTemplate=' + $distDir,
+        ('.Set CabinetNameTemplate=' + $cabName),
+        '.Set DiskDirectoryTemplate=.',
         '.Set Cabinet=on',
         '.Set Compress=on',
         'storhlp.sys',
         'storhlp.inf',
         'storhlp.cat'
     )
-    Set-Content -Path $ddf -Value ($lines -join "`r`n") -Encoding ASCII
+    $crlf = [string]([char]13) + [string]([char]10)
+    [System.IO.File]::WriteAllText($ddf, (($lines -join $crlf) + $crlf), [System.Text.Encoding]::ASCII)
     Invoke-Cmd ("cd /d `"$packageDir`" && makecab /f package.ddf") 'makecab'
 
-    $cab = Join-Path $distDir ('hwidspoof-driver-' + $version + '.cab')
+    $cab = Join-Path $distDir $cabName
+    $builtCab = Join-Path $packageDir $cabName
+    if (-not (Test-Path $builtCab)) { throw "cabinet not produced: $builtCab" }
+    Move-Item -Path $builtCab -Destination $cab -Force
     Write-Host ("  packaged {0}" -f $cab) -ForegroundColor Green
     Write-Host '  next: submit this CAB at https://partner.microsoft.com/dashboard/hardware' -ForegroundColor Cyan
     Write-Host '  as a driver submission with attestation signing, then install the returned storhlp.sys.' -ForegroundColor Cyan
