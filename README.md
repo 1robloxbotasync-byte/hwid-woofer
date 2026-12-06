@@ -30,7 +30,7 @@ path) or in a value that is snapshotted first and restored on `--uninstall`.
 | Physical disk serial | `IOCTL_STORAGE_QUERY_PROPERTY` → `SerialNumberOffset` | `Win32_DiskDrive`, most ACs |
 | Disk serial (SMART) | `IOCTL_SMART_RCV_DRIVE_DATA` + IDENTIFY words 10–19 | SMART tooling, some ACs |
 | Disk serial (ATA) | `IOCTL_ATA_PASS_THROUGH` + IDENTIFY at `DataBufferOffset + 20` | low-level scanners |
-| Volume serial | `IRP_MJ_QUERY_VOLUME_INFORMATION` / `FileFsVolumeInformation` | `GetVolumeInformation`, any serial hash |
+| Volume serial | minifilter on `IRP_MJ_QUERY_VOLUME_INFORMATION` / `FileFsVolumeInformation`, altitude 370130, patched on completion (queued through `FltDoCompletionProcessingWhenSafe` when the volume completes above passive — USB does) | `GetVolumeInformation`, any serial hash |
 | SMBIOS UUID + board/chassis/memory serials + BIOS strings | `mssmbios\Data\SMBiosData` rewritten in place by the driver, or from user mode when the driver cannot load; original restored on clear/unload/`--restore` | `Win32_BaseBoard`, `Win32_BIOS`, `Win32_PhysicalMemory`, `MSSmBios` |
 | `HARDWARE\DESCRIPTION\System\BIOS` | driver rewrites it on every apply and again at boot | registry readers |
 | Monitor EDID serial | bytes 0x0C–0x0F of every cached EDID blob, checksums resealed | display hashes |
@@ -375,11 +375,21 @@ Double-click `hwidspoof.exe`. It asks for admin up front, then gives you:
 | Reapply | push the stored profile again |
 
 `--status` also reports the filter's own counters — `volume queries N seen, N
-patched, N deferred, N skipped` and the same for disk queries. A seen count of
-zero on a machine that calls `GetVolumeInformation` means the filter is not in
-that volume's stack; a non-zero skipped count means the patch ran but had no
-safe buffer to write. It is the difference between a coverage bug and a timing
-bug, and it is the first line to read when a serial still comes back real.
+patched, N deferred, N skipped`, a `volume skip` line splitting the misses into
+`status`, `small buffer` and `irql`, and the same seen/patched pair for disk
+queries. A seen count of zero on a machine that calls `GetVolumeInformation`
+means the filter is not in that volume's stack. `irql` climbing means the safe
+queue refused the deferral; `small buffer` means the caller sized the struct
+short; `status` counts failed queries, which is normal noise from volume
+probes that never had a buffer to fill. It is the first line to read when a
+serial still comes back real.
+
+Volume serials reach user mode through a minifilter because user I/O is sent to
+`FileObject->DeviceObject` — the file system's own volume device — so nothing
+attached above or below it ever sees the query. Three volume filters attached
+and 13,572 queries passed with zero seen. The altitude lives in
+`Services\StorHlp\Instances`; `--install` writes that block before the driver
+loads, because `FltRegisterFilter` refuses a filter without one.
 
 Re-installing over a running driver no longer fails on "in use". The copy is
 tried, then a short stop, and if the loaded image still will not release the
