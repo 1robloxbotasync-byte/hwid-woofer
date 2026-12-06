@@ -51,6 +51,12 @@ typedef struct _HWID_FILTER {
     HWID_FILTER_KIND Kind;
     ULONG DiskNumber;
     ULONG VolumeIndex;
+    /*
+     * Volume Parameter Block of the device this filter sits on. A query
+     * issued against the file system never reaches a filter below it, so the
+     * serial is written where the file system reads it from instead.
+     */
+    struct _VPB *Vpb;
 } HWID_FILTER, *PHWID_FILTER;
 
 typedef enum _HWID_PATCH_TYPE {
@@ -1335,6 +1341,7 @@ static NTSTATUS HwidAttachFilter(
     Entry->DiskNumber = DiskNumber;
     Entry->VolumeIndex = VolumeIndex;
     Entry->Self = FilterDevice;
+    Entry->Vpb = (Kind == HwidFilterVolume) ? Target->Vpb : NULL;
     FilterDevice->DeviceExtension = Entry;
 
     FilterDevice->Flags |= Target->Flags & (DO_BUFFERED_IO | DO_DIRECT_IO | DO_POWER_PAGABLE);
@@ -1412,6 +1419,40 @@ static VOID HwidAttachAll(VOID)
             g_VolumeAttached[Letter] = TRUE;
         }
     }
+}
+
+/*
+ * GetVolumeInformation is answered by the file system above this filter, so a
+ * query issued against a file handle never reaches the volume device where
+ * the filter sits (measured: 0 volume queries seen, 244 disk queries seen).
+ * The value the file system reports is the VPB's serial, so that is what gets
+ * written. The pointer is only dereferenced when it carries the type the I/O
+ * manager stamps into every VPB; anything else is left alone.
+ */
+static VOID HwidApplyVolumeSerials(VOID)
+{
+    ULONG Serials[HWID_MAX_VOLUMES];
+    PLIST_ENTRY Node;
+    KIRQL OldIrql;
+
+    RtlZeroMemory(Serials, sizeof(Serials));
+    for (ULONG Index = 0; Index < HWID_MAX_VOLUMES; Index++) {
+        (VOID)HwidLockedVolumeSerial(Index, &Serials[Index]);
+    }
+
+    KeAcquireSpinLock(&g_FilterLock, &OldIrql);
+    for (Node = g_Filters.Flink; Node != &g_Filters; Node = Node->Flink) {
+        PHWID_FILTER Entry = CONTAINING_RECORD(Node, HWID_FILTER, ListEntry);
+        if (Entry->Kind != HwidFilterVolume || Entry->Vpb == NULL ||
+            Entry->VolumeIndex >= HWID_MAX_VOLUMES) {
+            continue;
+        }
+        if (Entry->Vpb->Type != IO_TYPE_VPB || Serials[Entry->VolumeIndex] == 0) {
+            continue;
+        }
+        Entry->Vpb->SerialNumber = Serials[Entry->VolumeIndex];
+    }
+    KeReleaseSpinLock(&g_FilterLock, OldIrql);
 }
 
 static VOID HwidDetachAll(VOID)
@@ -1617,6 +1658,7 @@ static NTSTATUS HwidSetConfig(_In_reads_bytes_(InputLength) const HWID_CONFIG *N
     /* Pick up anything that appeared since the last pass (removable disks,
        volumes mounted after boot). This runs at PASSIVE in IOCTL context. */
     HwidAttachAll();
+    HwidApplyVolumeSerials();
 
     return STATUS_SUCCESS;
 }
@@ -1834,6 +1876,7 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING Regi
     }
 
     HwidAttachAll();
+    HwidApplyVolumeSerials();
 
     DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
                "HWID: driver loaded, smbios=%lu bytes\n", g_OriginalSmbiosLength);
