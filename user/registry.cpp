@@ -512,6 +512,20 @@ bool RegistrySpoofer::Apply(const Identity& identity, bool dryRun, std::wstring&
                                   entry.present, error)) {
                     return false;
                 }
+                /*
+                 * An empty string is not an original: a value that was already
+                 * blank when the snapshot was taken means the machine's own
+                 * value was lost before this run. Storing it would hand the
+                 * blank back on restore and wipe the spoofed value in place,
+                 * which is how MachineGuid and ProductId ended up empty.
+                 */
+                if (entry.present && entry.data.empty() && entry.type == REG_SZ) {
+                    util::Logf(util::Level::Warn,
+                               L"  %ls\%ls is empty on this machine; not recorded as an "
+                               L"original",
+                               util::Redact(entry.subkey).c_str(), util::Redact(entry.value).c_str());
+                    continue;
+                }
                 snapshot_.push_back(std::move(entry));
             }
 
@@ -823,6 +837,13 @@ bool RegistrySpoofer::Restore(bool dryRun, std::wstring& error)
         const std::vector<uint8_t> data = util::HexDecode(fields[4]);
 
         if (!present) {
+            continue;
+        }
+        /* A stored empty string is not an original: putting it back blanked
+           MachineGuid and ProductId instead of restoring them. */
+        if (type == REG_SZ && data.empty()) {
+            util::Logf(util::Level::Warn,
+                       L"  %ls: no original was captured, left alone", value.c_str());
             continue;
         }
         if (dryRun) {
