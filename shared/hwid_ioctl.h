@@ -152,6 +152,8 @@ typedef struct _HWID_STATUS {
     ULONG DiskAttachStatus[4];
     LONG SmbiosOpenStatus;
     LONG SmbiosWriteStatus;
+    /* Attach result per drive letter 2..5 (C, D, E, F). */
+    ULONG VolumeAttachStatus[4];
 } HWID_STATUS, *PHWID_STATUS;
 
 #endif /* HWID_IOCTL_H */

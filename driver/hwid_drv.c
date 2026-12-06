@@ -133,6 +133,7 @@ static const GUID HwidVolumeInterface =
     {0x53f5630d, 0xb6bf, 0x11d0, {0x94, 0xf2, 0x00, 0xa0, 0xc9, 0x1e, 0xfb, 0x8b}};
 static ULONG g_DiskAttachStatus[HWID_MAX_DISKS];
 static WCHAR g_DiskPrefix[HWID_MAX_DISKS][128];
+static ULONG g_VolumeAttachStatus[HWID_MAX_VOLUMES];
 static volatile LONG g_BootRuns;
 static volatile LONG g_SmbiosReapplies;
 static volatile LONG g_BootSectorsPatched;
@@ -1397,12 +1398,8 @@ static NTSTATUS HwidAttachFilter(
             IoDeleteDevice(FilterDevice);
             return STATUS_NO_SUCH_DEVICE;
         }
-        if (Top == Target) {
-            ObDereferenceObject(Top);
-            ObDereferenceObject(FileObject);
-            IoDeleteDevice(FilterDevice);
-            return STATUS_OBJECT_NAME_NOT_FOUND;
-        }
+        /* Top may already be the file system's volume device, in which case
+           Top == Target and attaching to it is still above the file system. */
         AttachTarget = Top;
     }
 
@@ -1522,8 +1519,13 @@ static VOID HwidAttachAll(VOID)
         DriveBuffer[5] = L':';
         DriveBuffer[6] = L'\0';
 
-        if (!g_VolumeAttached[Letter] &&
-            NT_SUCCESS(HwidAttachFilter(DriveBuffer, HwidFilterVolume, 0, 0, Letter))) {
+        if (!g_VolumeAttached[Letter]) {
+            const NTSTATUS VolumeStatus =
+                HwidAttachFilter(DriveBuffer, HwidFilterVolume, 0, 0, Letter);
+            g_VolumeAttachStatus[Letter] = (ULONG)VolumeStatus;
+            if (!NT_SUCCESS(VolumeStatus)) {
+                continue;
+            }
             g_VolumeAttached[Letter] = TRUE;
         }
     }
@@ -1889,6 +1891,9 @@ static NTSTATUS HwidGetStatus(_Out_ PHWID_STATUS StatusReport)
     }
     StatusReport->SmbiosOriginBytes = g_OriginalSmbiosLength;
     StatusReport->SmbiosBuildStatus = g_SmbiosBuildStatus;
+    for (ULONG Index = 0; Index < 4; Index++) {
+        StatusReport->VolumeAttachStatus[Index] = g_VolumeAttachStatus[2 + Index];
+    }
     StatusReport->SmbiosOpenStatus = g_SmbiosOpenStatus;
     StatusReport->SmbiosWriteStatus = g_SmbiosWriteStatus;
 
@@ -1957,6 +1962,69 @@ static NTSTATUS HwidSetSmbiosOrigin(_In_reads_bytes_(Length) const UCHAR *Table,
     return STATUS_SUCCESS;
 }
 
+static NTSTATUS HwidSaveServedSmbios(VOID)
+{
+    HANDLE Key = NULL;
+    UNICODE_STRING ValueName;
+    NTSTATUS Status;
+
+    if (!g_Persisted) {
+        return STATUS_SUCCESS;
+    }
+    Status = HwidOpenParameters(&Key, KEY_SET_VALUE, TRUE);
+    if (!NT_SUCCESS(Status)) {
+        return Status;
+    }
+    ExAcquireResourceSharedLite(&g_SmbiosLock, TRUE);
+    if (g_ServedSmbios != NULL && g_ServedSmbiosLength >= 16) {
+        RtlInitUnicodeString(&ValueName, L"Table");
+        Status = ZwSetValueKey(Key, &ValueName, 0, REG_BINARY, g_ServedSmbios,
+                               g_ServedSmbiosLength);
+    }
+    ExReleaseResourceLite(&g_SmbiosLock);
+    ZwClose(Key);
+    return Status;
+}
+
+static VOID HwidLoadServedSmbios(VOID)
+{
+    HANDLE Key = NULL;
+    UNICODE_STRING ValueName;
+    PKEY_VALUE_PARTIAL_INFORMATION Info;
+    ULONG InfoSize = FIELD_OFFSET(KEY_VALUE_PARTIAL_INFORMATION, Data) + HWID_SMBIOS_MAX;
+    ULONG ResultLength = 0;
+    NTSTATUS Status;
+
+    Status = HwidOpenParameters(&Key, KEY_READ, FALSE);
+    if (!NT_SUCCESS(Status)) {
+        return;
+    }
+    Info = ExAllocatePool2(POOL_FLAG_PAGED, InfoSize, HWID_TAG);
+    if (Info == NULL) {
+        ZwClose(Key);
+        return;
+    }
+    RtlInitUnicodeString(&ValueName, L"Table");
+    Status = ZwQueryValueKey(Key, &ValueName, KeyValuePartialInformation, Info, InfoSize,
+                             &ResultLength);
+    if (NT_SUCCESS(Status) && Info->Type == REG_BINARY && Info->DataLength >= 16 &&
+        Info->DataLength <= HWID_SMBIOS_MAX) {
+        PUCHAR Copy = ExAllocatePool2(POOL_FLAG_NON_PAGED, Info->DataLength, HWID_TAG);
+        if (Copy != NULL) {
+            RtlCopyMemory(Copy, Info->Data, Info->DataLength);
+            ExAcquireResourceExclusiveLite(&g_SmbiosLock, TRUE);
+            if (g_ServedSmbios != NULL) {
+                ExFreePoolWithTag(g_ServedSmbios, HWID_TAG);
+            }
+            g_ServedSmbios = Copy;
+            g_ServedSmbiosLength = Info->DataLength;
+            ExReleaseResourceLite(&g_SmbiosLock);
+        }
+    }
+    ExFreePoolWithTag(Info, HWID_TAG);
+    ZwClose(Key);
+}
+
 static NTSTATUS HwidSetSmbiosTable(_In_reads_bytes_(Length) const UCHAR *Table, ULONG Length)
 {
     PUCHAR Copy;
@@ -1980,6 +2048,7 @@ static NTSTATUS HwidSetSmbiosTable(_In_reads_bytes_(Length) const UCHAR *Table, 
     if (Old != NULL) {
         ExFreePoolWithTag(Old, HWID_TAG);
     }
+    (VOID)HwidSaveServedSmbios();
     return STATUS_SUCCESS;
 }
 
@@ -2320,6 +2389,7 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING Regi
         PHWID_CONFIG Boot = ExAllocatePool2(POOL_FLAG_PAGED, sizeof(*Boot), HWID_TAG);
         if (Boot != NULL) {
             if (NT_SUCCESS(HwidLoadPersistedConfig())) {
+                HwidLoadServedSmbios();
                 HwidCopyConfigOut(Boot);
                 if ((Boot->Flags & HWID_CFG_SMBIOS) != 0) {
                     (VOID)HwidBuildSmbiosImage(Boot);
