@@ -111,6 +111,11 @@ typedef struct _HWID_STATUS {
     ULONG VolumeSkipped;
     ULONG DiskQueries;
     ULONG DiskPatched;
+
+    /* Volume filters whose VPB was usable, and how many boot-time reapplies
+       have run (the firmware table is republished after the driver loads). */
+    ULONG VolumeVpb;
+    ULONG SmbiosReapplies;
 } HWID_STATUS, *PHWID_STATUS;
 
 #endif /* HWID_IOCTL_H */

@@ -107,6 +107,19 @@ static BOOLEAN g_DiskAttached[HWID_MAX_DISKS];
 static BOOLEAN g_PartAttached[HWID_MAX_DISKS];
 static BOOLEAN g_VolumeAttached[HWID_MAX_VOLUMES];
 
+/*
+ * Boot-time self-repair. The driver loads before mssmbios publishes
+ * SMBiosData, so a rebuild attempted in DriverEntry has nothing to read and
+ * the real table wins. A timer queues a passive work item that re-attaches to
+ * whatever has appeared (USB disks, mounted volumes) and rewrites the table
+ * once it exists.
+ */
+static PIO_WORKITEM g_BootWorkItem;
+static volatile LONG g_BootWorkQueued;
+static volatile LONG g_TimerTicks;
+static volatile LONG g_SmbiosReapplies;
+static ULONG g_TimerSmbiosPasses;
+
 /* Query counters, reported through HWID_IOCTL_GET_STATUS. */
 static volatile LONG g_VolumeQueries;
 static volatile LONG g_VolumePatched;
@@ -1455,6 +1468,55 @@ static VOID HwidApplyVolumeSerials(VOID)
     KeReleaseSpinLock(&g_FilterLock, OldIrql);
 }
 
+static VOID HwidBootWork(_In_ PDEVICE_OBJECT DeviceObject, _In_ PVOID Context)
+{
+    ULONG Tick;
+
+    UNREFERENCED_PARAMETER(DeviceObject);
+    UNREFERENCED_PARAMETER(Context);
+
+    HwidAttachAll();
+    HwidApplyVolumeSerials();
+
+    Tick = (ULONG)g_TimerTicks;
+    if (Tick > 0 && Tick <= 8) {
+        PHWID_CONFIG Snapshot =
+            ExAllocatePool2(POOL_FLAG_PAGED, sizeof(*Snapshot), HWID_TAG);
+        if (Snapshot != NULL) {
+            HwidCopyConfigOut(Snapshot);
+            if ((Snapshot->Flags & HWID_CFG_SMBIOS) != 0) {
+                if (NT_SUCCESS(HwidBuildSmbiosImage(Snapshot))) {
+                    (VOID)InterlockedIncrement(&g_SmbiosReapplies);
+                }
+                (VOID)HwidWriteHardwareBios(Snapshot);
+            }
+            ExFreePoolWithTag(Snapshot, HWID_TAG);
+        }
+    }
+
+    InterlockedExchange(&g_BootWorkQueued, 0);
+}
+
+static VOID HwidTimerRoutine(_In_ PDEVICE_OBJECT DeviceObject, _In_ PVOID Context)
+{
+    const LONG Tick = InterlockedIncrement(&g_TimerTicks);
+
+    UNREFERENCED_PARAMETER(DeviceObject);
+    UNREFERENCED_PARAMETER(Context);
+
+    if (g_BootWorkItem == NULL) {
+        return;
+    }
+    /* Every 15 s for the first two minutes, then once every ten. */
+    if (Tick > 8 && (Tick % 40) != 0) {
+        return;
+    }
+    if (InterlockedCompareExchange(&g_BootWorkQueued, 1, 0) != 0) {
+        return;
+    }
+    IoQueueWorkItem(g_BootWorkItem, HwidBootWork, DelayedWorkQueue, NULL);
+}
+
 static VOID HwidDetachAll(VOID)
 {
     for (;;) {
@@ -1520,6 +1582,9 @@ static NTSTATUS HwidGetStatus(_Out_ PHWID_STATUS StatusReport)
             break;
         case HwidFilterVolume:
             StatusReport->VolumeFilters++;
+            if (Entry->Vpb != NULL && Entry->Vpb->Type == IO_TYPE_VPB) {
+                StatusReport->VolumeVpb++;
+            }
             break;
         default:
             break;
@@ -1540,6 +1605,7 @@ static NTSTATUS HwidGetStatus(_Out_ PHWID_STATUS StatusReport)
     StatusReport->VolumeSkipped = (ULONG)g_VolumeSkipped;
     StatusReport->DiskQueries = (ULONG)g_DiskQueries;
     StatusReport->DiskPatched = (ULONG)g_DiskPatched;
+    StatusReport->SmbiosReapplies = (ULONG)g_SmbiosReapplies;
 
     KeAcquireSpinLock(&g_ConfigLock, &OldIrql);
     StatusReport->ConfigVersion = g_Config.Version;
@@ -1753,6 +1819,19 @@ static VOID HwidDriverUnload(_In_ PDRIVER_OBJECT DriverObject)
 
     UNREFERENCED_PARAMETER(DriverObject);
 
+    /* Stop the timer before anything it touches goes away. */
+    if (g_ControlDevice != NULL) {
+        IoStopTimer(g_ControlDevice);
+    }
+    for (int wait = 0; wait < 200 && InterlockedCompareExchange(&g_BootWorkQueued, 0, 0) != 0;
+         wait++) {
+        KeStallExecutionProcessor(1000);
+    }
+    if (g_BootWorkItem != NULL) {
+        IoFreeWorkItem(g_BootWorkItem);
+        g_BootWorkItem = NULL;
+    }
+
     HwidDetachAll();
 
     /* Put the firmware table back before the snapshot is freed. */
@@ -1877,6 +1956,19 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING Regi
 
     HwidAttachAll();
     HwidApplyVolumeSerials();
+
+    /*
+     * Start the self-repair timer last: it is what makes the identity survive
+     * the boot, because both mssmbios and USB enumeration happen after this
+     * entry point runs.
+     */
+    {
+        g_BootWorkItem = IoAllocateWorkItem(g_ControlDevice);
+        if (g_BootWorkItem != NULL) {
+            IoInitializeTimer(g_ControlDevice, HwidTimerRoutine, NULL);
+            IoStartTimer(g_ControlDevice);
+        }
+    }
 
     DbgPrintEx(DPFLTR_IHVDRIVER_ID, DPFLTR_INFO_LEVEL,
                "HWID: driver loaded, smbios=%lu bytes\n", g_OriginalSmbiosLength);

@@ -451,6 +451,9 @@ int DoStatus(const Options& options)
                status.VolumeSkipped);
     util::Logf(util::Level::Info, L"  disk queries       %lu seen, %lu patched", status.DiskQueries,
                status.DiskPatched);
+    util::Logf(util::Level::Info, L"  volume VPB         %lu of %lu usable", status.VolumeVpb,
+               status.VolumeFilters);
+    util::Logf(util::Level::Info, L"  smbios reapplies   %lu (boot self-repair)", status.SmbiosReapplies);
     return 0;
 }
 
