@@ -154,6 +154,9 @@ typedef struct _HWID_STATUS {
     LONG SmbiosWriteStatus;
     /* Attach result per drive letter 2..5 (C, D, E, F). */
     ULONG VolumeAttachStatus[4];
+    /* Minifilter registration and how many volumes it mapped to a letter. */
+    LONG FltStatus;
+    ULONG FltVolumes;
 } HWID_STATUS, *PHWID_STATUS;
 
 #endif /* HWID_IOCTL_H */

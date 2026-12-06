@@ -16,10 +16,11 @@
  * and removes every attachment in DriverUnload.
  */
 
-#include <ntddk.h>
+#include <fltKernel.h>
 #include <ntstrsafe.h>
 #include <ntdddisk.h>
-#include <ntddstor.h>
+/* ntddstor.h arrives through fltKernel.h; including it again redefines every
+   storage interface GUID from the second WDK copy on the include path. */
 #include <ntddscsi.h>
 
 #include "../shared/hwid_ioctl.h"
@@ -152,11 +153,118 @@ static volatile LONG g_VolumeSkipped;
 static volatile LONG g_DiskQueries;
 static volatile LONG g_DiskPatched;
 
+static BOOLEAN HwidLockedVolumeSerial(_In_ ULONG VolumeIndex, _Out_ PULONG Serial);
+static BOOLEAN HwidSmbiosMatches(VOID);
+
+/*
+ * A FileFsVolumeInformation query never reaches a device attached above the
+ * file system: user I/O is sent to FileObject->DeviceObject, which is the file
+ * system's volume device, not the top of its attached chain (measured: 0
+ * volume queries with three volume filters attached). A minifilter is the only
+ * supported place to see it.
+ */
+static PFLT_FILTER g_FltFilter;
+static PFLT_VOLUME g_FltVolumes[HWID_MAX_VOLUMES];
+static volatile LONG g_FltStatus;
+static volatile LONG g_FltVolumesMapped;
+
+FLT_PREOP_CALLBACK_STATUS HwidPreQueryVolume(_Inout_ PFLT_CALLBACK_DATA Data,
+                                             _In_ PCFLT_RELATED_OBJECTS FltObjects,
+                                             _Out_ PVOID *CompletionContext);
+
+FLT_POSTOP_CALLBACK_STATUS HwidPostQueryVolume(_Inout_ PFLT_CALLBACK_DATA Data,
+                                               _In_ PCFLT_RELATED_OBJECTS FltObjects,
+                                               _In_opt_ PVOID CompletionContext,
+                                               _In_ FLT_POST_OPERATION_FLAGS Flags);
+
+FLT_PREOP_CALLBACK_STATUS HwidPreQueryVolume(_Inout_ PFLT_CALLBACK_DATA Data,
+                                             _In_ PCFLT_RELATED_OBJECTS FltObjects,
+                                             _Out_ PVOID *CompletionContext)
+{
+    ULONG Serial = 0;
+
+    *CompletionContext = NULL;
+    if (Data->Iopb->Parameters.QueryVolumeInformation.FsInformationClass !=
+        FileFsVolumeInformation) {
+        return FLT_PREOP_SUCCESS_NO_CALLBACK;
+    }
+    (VOID)InterlockedIncrement(&g_VolumeQueries);
+
+    for (ULONG Index = 0; Index < HWID_MAX_VOLUMES; Index++) {
+        if (g_FltVolumes[Index] != NULL && g_FltVolumes[Index] == FltObjects->Volume &&
+            HwidLockedVolumeSerial(Index, &Serial) && Serial != 0) {
+            *CompletionContext = (PVOID)(ULONG_PTR)Serial;
+            return FLT_PREOP_SUCCESS_WITH_CALLBACK;
+        }
+    }
+    return FLT_PREOP_SUCCESS_NO_CALLBACK;
+}
+
+FLT_POSTOP_CALLBACK_STATUS HwidPostQueryVolume(_Inout_ PFLT_CALLBACK_DATA Data,
+                                               _In_ PCFLT_RELATED_OBJECTS FltObjects,
+                                               _In_opt_ PVOID CompletionContext,
+                                               _In_ FLT_POST_OPERATION_FLAGS Flags)
+{
+    const ULONG Serial = (ULONG)(ULONG_PTR)CompletionContext;
+
+    UNREFERENCED_PARAMETER(FltObjects);
+    UNREFERENCED_PARAMETER(Flags);
+
+    if (Serial == 0 || !NT_SUCCESS(Data->IoStatus.Status) ||
+        Data->IoStatus.Information < sizeof(FILE_FS_VOLUME_INFORMATION) ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        (VOID)InterlockedIncrement(&g_VolumeSkipped);
+        return FLT_POSTOP_FINISHED_PROCESSING;
+    }
+
+    {
+        PFILE_FS_VOLUME_INFORMATION Info =
+            (PFILE_FS_VOLUME_INFORMATION)
+                Data->Iopb->Parameters.QueryVolumeInformation.VolumeBuffer;
+        if (Info != NULL) {
+            Info->VolumeSerialNumber = Serial;
+            (VOID)InterlockedIncrement(&g_VolumePatched);
+        } else {
+            (VOID)InterlockedIncrement(&g_VolumeSkipped);
+        }
+    }
+    return FLT_POSTOP_FINISHED_PROCESSING;
+}
+
+static const FLT_OPERATION_REGISTRATION HwidFltCallbacks[] = {
+    {IRP_MJ_QUERY_VOLUME_INFORMATION, 0, HwidPreQueryVolume, HwidPostQueryVolume},
+    {IRP_MJ_OPERATION_END}};
+
+static NTSTATUS HwidFltUnload(_In_ FLT_FILTER_UNLOAD_FLAGS Flags)
+{
+    UNREFERENCED_PARAMETER(Flags);
+    return STATUS_SUCCESS;
+}
+
+static const FLT_REGISTRATION HwidFltRegistration = {
+    sizeof(FLT_REGISTRATION),
+    FLT_REGISTRATION_VERSION,
+    0,
+    NULL,
+    HwidFltCallbacks,
+    HwidFltUnload,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+    NULL,
+    NULL};
+
+
 static NTSTATUS HwidSpoofBootSector(_In_ struct _HWID_FILTER *Filter, _In_ PIRP Irp);
 static VOID HwidCaptureOriginalSmbios(VOID);
 static NTSTATUS HwidPublishSmbios(_In_ const HWID_CONFIG *Config);
 static VOID HwidAttachAll(VOID);
 static VOID HwidApplyVolumeSerials(VOID);
+static BOOLEAN HwidLockedVolumeSerial(_In_ ULONG VolumeIndex, _Out_ PULONG Serial);
 static NTSTATUS HwidWriteSmbiosValue(_In_reads_bytes_(Length) PVOID Data, ULONG Length);
 static VOID HwidDropPatchedSmbios(_In_ BOOLEAN RestoreOriginal);
 static NTSTATUS HwidSavePersistedConfig(VOID);
@@ -1527,6 +1635,18 @@ static VOID HwidAttachAll(VOID)
                 continue;
             }
             g_VolumeAttached[Letter] = TRUE;
+
+            if (g_FltFilter != NULL && g_FltVolumes[Letter] == NULL) {
+                UNICODE_STRING VolumeName;
+                PFLT_VOLUME FltVolume = NULL;
+
+                RtlInitUnicodeString(&VolumeName, DriveBuffer);
+                if (NT_SUCCESS(
+                        FltGetVolumeFromName(g_FltFilter, &VolumeName, &FltVolume))) {
+                    g_FltVolumes[Letter] = FltVolume;
+                    (VOID)InterlockedIncrement(&g_FltVolumesMapped);
+                }
+            }
         }
     }
 }
@@ -1772,7 +1892,7 @@ static VOID HwidAutoWorker(_In_ PVOID Context)
          * by whoever publishes last, so a few passes are needed. Three good
          * rebuilds is enough; after that only the attach passes keep running.
          */
-        if (Pass < 30 && g_SmbiosReapplies < 3 && g_OriginalSmbios != NULL) {
+        if (g_OriginalSmbios != NULL && !HwidSmbiosMatches()) {
             PHWID_CONFIG Snapshot =
                 ExAllocatePool2(POOL_FLAG_PAGED, sizeof(*Snapshot), HWID_TAG);
             if (Snapshot != NULL) {
@@ -1894,6 +2014,8 @@ static NTSTATUS HwidGetStatus(_Out_ PHWID_STATUS StatusReport)
     for (ULONG Index = 0; Index < 4; Index++) {
         StatusReport->VolumeAttachStatus[Index] = g_VolumeAttachStatus[2 + Index];
     }
+    StatusReport->FltStatus = g_FltStatus;
+    StatusReport->FltVolumes = (ULONG)g_FltVolumesMapped;
     StatusReport->SmbiosOpenStatus = g_SmbiosOpenStatus;
     StatusReport->SmbiosWriteStatus = g_SmbiosWriteStatus;
 
@@ -2052,6 +2174,30 @@ static NTSTATUS HwidSetSmbiosTable(_In_reads_bytes_(Length) const UCHAR *Table, 
     return STATUS_SUCCESS;
 }
 
+/* True when the published value already holds what this driver would write. */
+static BOOLEAN HwidSmbiosMatches(VOID)
+{
+    PVOID Data = NULL;
+    ULONG DataLength = 0;
+    ULONG ValueType = 0;
+    BOOLEAN Match = FALSE;
+
+    if (!NT_SUCCESS(HwidReadRegistryValue(HwidSmbiosKeyPath, L"SMBiosData", &Data, &DataLength,
+                                          &ValueType))) {
+        return FALSE;
+    }
+    ExAcquireResourceSharedLite(&g_SmbiosLock, TRUE);
+    if (g_PatchedSmbios != NULL && DataLength == g_PatchedSmbiosLength &&
+        RtlEqualMemory(Data, g_PatchedSmbios, DataLength)) {
+        Match = TRUE;
+    }
+    ExReleaseResourceLite(&g_SmbiosLock);
+    if (Data != NULL) {
+        ExFreePoolWithTag(Data, HWID_TAG);
+    }
+    return Match;
+}
+
 /*
  * Publish the firmware table: the finished image when user mode supplied one,
  * otherwise a rebuild from the originals.
@@ -2166,6 +2312,8 @@ static NTSTATUS HwidSetConfig(_In_reads_bytes_(InputLength) const HWID_CONFIG *N
     }
     if ((Local->Flags & HWID_CFG_PERSIST) != 0) {
         (VOID)HwidSavePersistedConfig();
+        /* g_Persisted is only set by that save, so the table follows it. */
+        (VOID)HwidSaveServedSmbios();
     } else {
         /* A non-perma apply cancels any earlier stored identity. */
         HwidDeletePersistedConfig();
@@ -2278,6 +2426,17 @@ static VOID HwidDriverUnload(_In_ PDRIVER_OBJECT DriverObject)
     UNICODE_STRING SymbolicLink;
 
     UNREFERENCED_PARAMETER(DriverObject);
+
+    if (g_FltFilter != NULL) {
+        FltUnregisterFilter(g_FltFilter);
+        g_FltFilter = NULL;
+    }
+    for (ULONG Index = 0; Index < HWID_MAX_VOLUMES; Index++) {
+        if (g_FltVolumes[Index] != NULL) {
+            FltObjectDereference(g_FltVolumes[Index]);
+            g_FltVolumes[Index] = NULL;
+        }
+    }
 
     HwidUnregisterNotifications();
 
@@ -2410,6 +2569,20 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING Regi
      * the session, so the error is not fatal.
      */
     HwidRegisterNotifications();
+
+    /*
+     * The volume info path: user I/O targets the file system's own volume
+     * device, so only a minifilter sees FileFsVolumeInformation queries.
+     */
+    {
+        PFLT_FILTER Filter = NULL;
+        NTSTATUS FltStatus = FltRegisterFilter(DriverObject, &HwidFltRegistration, &Filter);
+        g_FltStatus = FltStatus;
+        if (NT_SUCCESS(FltStatus)) {
+            g_FltFilter = Filter;
+            (VOID)FltStartFiltering(Filter);
+        }
+    }
 
     KeInitializeEvent(&g_AutoStop, NotificationEvent, FALSE);
     {

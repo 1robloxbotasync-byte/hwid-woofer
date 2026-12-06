@@ -142,6 +142,47 @@ std::wstring LoadAdvice(DWORD startError)
     return L".";
 }
 
+/*
+ * FltRegisterFilter refuses a filter that has no altitude, and the altitude is
+ * not in the code: the filter manager reads it from the service's Instances
+ * key, the same block an INF would install. Live minifilters sit in
+ * 370000-389999; the driver stamps itself there so registration succeeds
+ * without an INF.
+ */
+void WriteFilterInstances(std::wstring& error)
+{
+    const std::wstring base = std::wstring(L"SYSTEM\\CurrentControlSet\\Services\\") +
+                              kServiceName + L"\\Instances";
+    const std::wstring instance = base + L"\\" + kServiceName + L" Instance";
+
+    HKEY key = nullptr;
+    if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, base.c_str(), 0, nullptr, 0, KEY_WRITE, nullptr, &key,
+                        nullptr) != ERROR_SUCCESS) {
+        error = L"Cannot create the filter Instances key: " + util::FormatWin32Error(GetLastError());
+        return;
+    }
+    const wchar_t instanceName[] = L"StorHlp Instance";
+    (VOID)RegSetValueExW(key, L"DefaultInstance", 0, REG_SZ,
+                         reinterpret_cast<const BYTE*>(instanceName),
+                         sizeof(instanceName) - sizeof(wchar_t));
+    RegCloseKey(key);
+
+    if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, instance.c_str(), 0, nullptr, 0, KEY_WRITE, nullptr,
+                        &key, nullptr) != ERROR_SUCCESS) {
+        error = L"Cannot create the filter instance key: " + util::FormatWin32Error(GetLastError());
+        return;
+    }
+    const wchar_t altitude[] = L"370130";
+    (VOID)RegSetValueExW(key, L"Altitude", 0, REG_SZ,
+                         reinterpret_cast<const BYTE*>(altitude),
+                         sizeof(altitude) - sizeof(wchar_t));
+    const DWORD flags = 0;
+    (VOID)RegSetValueExW(key, L"Flags", 0, REG_DWORD,
+                         reinterpret_cast<const BYTE*>(&flags), sizeof(flags));
+    RegCloseKey(key);
+    error.clear();
+}
+
 } // namespace
 
 DriverClient::~DriverClient()
@@ -229,6 +270,16 @@ bool DriverClient::InstallAndStart(const std::wstring& driverPath, DWORD startTy
             (VOID)DeleteFileW(installedPath.c_str());
         }
     };
+
+    /* Must exist before the driver loads, or the volume-info minifilter never
+       registers and volume serial queries keep returning the firmware value. */
+    {
+        std::wstring instanceError;
+        WriteFilterInstances(instanceError);
+        if (!instanceError.empty()) {
+            util::Logf(util::Level::Warn, L"  %ls", instanceError.c_str());
+        }
+    }
 
     if (imageDeferred) {
         /*

@@ -321,7 +321,7 @@ if (-not $UserOnly) {
             Invoke-Cmd $compile 'wdk-cl'
             $link = "call `"$vcvars`" >nul && link /nologo /DRIVER /SUBSYSTEM:NATIVE " +
                 "/ENTRY:DriverEntry /LIBPATH:`"$kmLib`" /OUT:`"$sys`" `"$object`" `"$resources`" " +
-                'ntoskrnl.lib hal.lib wdm.lib BufferOverflowK.lib ntstrsafe.lib'
+                'ntoskrnl.lib hal.lib wdm.lib BufferOverflowK.lib ntstrsafe.lib FltMgr.lib'
             Invoke-Cmd $link 'wdk-link'
             if (-not (Test-Path $sys)) { throw "driver output missing: $sys" }
             $driverPath = $sys

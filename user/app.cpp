@@ -536,6 +536,8 @@ int DoStatus(const Options& options)
     util::Logf(util::Level::Info, L"  disk attach        0:0x%08lX 1:0x%08lX 2:0x%08lX 3:0x%08lX",
                status.DiskAttachStatus[0], status.DiskAttachStatus[1], status.DiskAttachStatus[2],
                status.DiskAttachStatus[3]);
+    util::Logf(util::Level::Info, L"  minifilter         status 0x%08lX, %lu volume(s) mapped",
+               static_cast<unsigned long>(status.FltStatus), status.FltVolumes);
     util::Logf(util::Level::Info, L"  volume attach      C:0x%08lX D:0x%08lX E:0x%08lX F:0x%08lX",
                status.VolumeAttachStatus[0], status.VolumeAttachStatus[1],
                status.VolumeAttachStatus[2], status.VolumeAttachStatus[3]);
