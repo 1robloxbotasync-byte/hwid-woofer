@@ -915,6 +915,20 @@ int DoSpoof(const Options& options)
             failures.push_back(L"driver config");
         } else {
             util::Log(util::Level::Ok, L"  configuration applied");
+
+            /*
+             * SET_CONFIG returning success only means the IOCTL landed. The
+             * driver keeps the configuration it read at boot, and a build
+             * whose HWID_CONFIG layout changed leaves an older image holding
+             * an empty one - every surface then reads real while the install
+             * says it worked. Read the generation back and say so.
+             */
+            HWID_STATUS applied{};
+            if (client.GetStatus(applied, error) && applied.ConfigGeneration == 0) {
+                util::Log(util::Level::Warn,
+                          L"  the driver is running without a configuration (layout mismatch "
+                          L"with the loaded image); reboot once and reapply");
+            }
         }
         client.Close();
     }
