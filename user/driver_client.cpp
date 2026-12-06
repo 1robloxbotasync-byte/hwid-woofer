@@ -39,48 +39,6 @@ std::wstring InstalledDriverPath()
     return std::wstring(systemDir) + L"\\drivers\\" + HWID_DRIVER_FILE;
 }
 
-/* Best-effort stop. A filter driver with attached devices may refuse to
- * unload, and waiting forever on it leaves the service wedged in
- * STOP_PENDING, so this gives up quickly and lets the caller fall back. */
-bool TryStopService(DWORD milliseconds)
-{
-    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
-    if (scm == nullptr) {
-        return false;
-    }
-    SC_HANDLE service = OpenServiceW(scm, kServiceName, SERVICE_STOP | SERVICE_QUERY_STATUS);
-    if (service == nullptr) {
-        CloseServiceHandle(scm);
-        return true;
-    }
-
-    SERVICE_STATUS status{};
-    (void)ControlService(service, SERVICE_CONTROL_STOP, &status);
-    bool stopped = false;
-    const ULONGLONG deadline = GetTickCount64() + milliseconds;
-    while (GetTickCount64() < deadline) {
-        SERVICE_STATUS_PROCESS processStatus{};
-        DWORD needed = 0;
-        if (!QueryServiceStatusEx(service, SC_STATUS_PROCESS_INFO,
-                                  reinterpret_cast<LPBYTE>(&processStatus),
-                                  sizeof(processStatus), &needed)) {
-            break;
-        }
-        if (processStatus.dwCurrentState == SERVICE_STOPPED) {
-            stopped = true;
-            break;
-        }
-        if (processStatus.dwCurrentState == SERVICE_STOP_PENDING) {
-            Sleep(100);
-            continue;
-        }
-        break;
-    }
-    CloseServiceHandle(service);
-    CloseServiceHandle(scm);
-    return stopped;
-}
-
 /*
  * Puts the new image in place. Three outcomes:
  *   - copied now
@@ -107,10 +65,13 @@ bool InstallImage(const std::wstring& driverPath, bool& deferred, std::wstring& 
         return false;
     }
 
-    (void)TryStopService(5000);
-    if (CopyFileW(driverPath.c_str(), installedPath.c_str(), FALSE)) {
-        return true;
-    }
+    /*
+     * Deliberately no stop attempt here. A filter driver with attached
+     * volumes does not unload, so trying leaves the service wedged in
+     * STOP_PENDING and takes the control device down with it - the session
+     * loses every kernel surface and the copy still fails. Staging for the
+     * boot is the only path that works, and it costs one reboot.
+     */
 
     /*
      * The kernel still owns the image. Stage it beside the live one and let
