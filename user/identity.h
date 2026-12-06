@@ -48,6 +48,11 @@ struct Identity {
     std::string processorSerial;
 
     std::array<std::string, 32> diskSerials{};
+    /* Model, firmware revision and vendor as the disk reports them. Real
+       model with a fake serial is itself a fingerprint. */
+    std::array<std::string, 32> diskModels{};
+    std::array<std::string, 32> diskFirmwares{};
+    std::array<std::string, 32> diskVendors{};
     std::array<std::string, 26> volumeSerials{};
     std::array<std::string, 8> memorySerials{};
 

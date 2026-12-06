@@ -339,6 +339,15 @@ HWID_CONFIG BuildConfig(const Identity& identity, const Options& options)
         CopyText(config.DiskSerial[index], sizeof(config.DiskSerial[index]),
                  identity.diskSerials[index]);
     }
+    for (size_t index = 0; index < identity.diskModels.size() && index < HWID_MAX_DISKS;
+         index++) {
+        CopyText(config.DiskModel[index], sizeof(config.DiskModel[index]),
+                 identity.diskModels[index]);
+        CopyText(config.DiskFirmware[index], sizeof(config.DiskFirmware[index]),
+                 identity.diskFirmwares[index]);
+        CopyText(config.DiskVendor[index], sizeof(config.DiskVendor[index]),
+                 identity.diskVendors[index]);
+    }
     for (size_t index = 0; index < identity.volumeSerials.size() && index < HWID_MAX_VOLUMES;
          index++) {
         CopyText(config.VolumeSerial[index], sizeof(config.VolumeSerial[index]),
@@ -534,8 +543,12 @@ int DoStatus(const Options& options)
     util::Logf(util::Level::Info, L"  smbios reapplies   %lu (boot self-repair)", status.SmbiosReapplies);
     util::Logf(util::Level::Info, L"  self-repair passes %lu", status.BootRuns);
     util::Logf(util::Level::Info, L"  boot sectors       %lu patched", status.BootSectorsPatched);
-    util::Logf(util::Level::Info, L"  physical smbios    0x%08lX, %lu patch(es)",
-               static_cast<unsigned long>(status.PhysSmbiosStatus), status.PhysSmbiosPatched);
+    util::Logf(util::Level::Info,
+               L"  physical smbios    0x%08lX, %lu patch(es), anchor 0x%04lX, table 0x%llX "
+               L"(%lu bytes, first 0x%08lX)",
+               static_cast<unsigned long>(status.PhysSmbiosStatus), status.PhysSmbiosPatched,
+               status.PhysAnchorOffset, status.PhysTableAddress, status.PhysTableLength,
+               status.PhysFirstBytes);
     util::Logf(util::Level::Info, L"  firmware originals %lu bytes, build status 0x%08lX",
                status.SmbiosOriginBytes, static_cast<unsigned long>(status.SmbiosBuildStatus));
     util::Logf(util::Level::Info, L"  disk attach        0:0x%08lX 1:0x%08lX 2:0x%08lX 3:0x%08lX",

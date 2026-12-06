@@ -73,6 +73,9 @@ typedef struct _HWID_PATCH_CONTEXT {
     HWID_PATCH_TYPE Type;
     ULONG VolumeSerial;
     CHAR Serial[HWID_MAX_SERIAL_LEN];
+    CHAR Model[32];
+    CHAR Firmware[16];
+    CHAR Vendor[16];
 } HWID_PATCH_CONTEXT, *PHWID_PATCH_CONTEXT;
 
 /* ------------------------------------------------------------------ */
@@ -143,6 +146,11 @@ static volatile LONG g_SmbiosBuildStatus;
    a failed patch is a number to read instead of a mystery. */
 static volatile LONG g_PhysSmbiosStatus = STATUS_UNSUCCESSFUL;
 static volatile LONG g_PhysSmbiosPatched;
+static volatile LONG g_PhysAnchorOffset;
+static volatile LONG g_PhysTableLength;
+static volatile LONG g_PhysTableAddressLow;
+static volatile LONG g_PhysTableAddressHigh;
+static volatile LONG g_PhysFirstBytes;
 /* The finished table from user mode, published at every boot. */
 static PUCHAR g_ServedSmbios;
 static ULONG g_ServedSmbiosLength;
@@ -520,6 +528,25 @@ static VOID HwidLockedCopyDiskSerial(ULONG Disk, _Out_writes_z_(HWID_MAX_SERIAL_
     }
     KeAcquireSpinLock(&g_ConfigLock, &OldIrql);
     HwidCopyAnsi(Dest, HWID_MAX_SERIAL_LEN, g_Config.DiskSerial[Disk]);
+    KeReleaseSpinLock(&g_ConfigLock, OldIrql);
+}
+
+static VOID HwidLockedCopyDiskIdentity(ULONG Disk, _Out_writes_(32) PCHAR Model,
+                                       _Out_writes_(16) PCHAR Firmware,
+                                       _Out_writes_(16) PCHAR Vendor)
+{
+    KIRQL OldIrql;
+
+    Model[0] = '\0';
+    Firmware[0] = '\0';
+    Vendor[0] = '\0';
+    if (Disk >= HWID_MAX_DISKS) {
+        return;
+    }
+    KeAcquireSpinLock(&g_ConfigLock, &OldIrql);
+    HwidCopyAnsi(Model, 32, g_Config.DiskModel[Disk]);
+    HwidCopyAnsi(Firmware, 16, g_Config.DiskFirmware[Disk]);
+    HwidCopyAnsi(Vendor, 16, g_Config.DiskVendor[Disk]);
     KeReleaseSpinLock(&g_ConfigLock, OldIrql);
 }
 
@@ -1165,6 +1192,41 @@ static VOID HwidWriteAtaString(_Out_writes_(DestLength) UCHAR *Dest, ULONG DestL
     }
 }
 
+/*
+ * Replaces a descriptor string in place, never growing it: the model, firmware
+ * and vendor strings share the same buffer and each one is bounded by the next
+ * offset, so writing past the original length would eat its neighbour.
+ */
+static VOID HwidPatchDescriptorString(_In_ PSTORAGE_DEVICE_DESCRIPTOR Descriptor,
+                                      _In_ ULONG OutputLength, _In_ ULONG Offset,
+                                      _In_z_ const CHAR *Replacement)
+{
+    ULONG Space;
+    ULONG Original = 0;
+    ULONG Wanted = 0;
+    PCHAR Target;
+
+    if (Offset == 0 || Offset >= OutputLength || HwidStringEmpty(Replacement)) {
+        return;
+    }
+    Space = OutputLength - Offset;
+    Target = (PCHAR)Descriptor + Offset;
+    while (Original + 1 < Space && Target[Original] != '\0') {
+        Original++;
+    }
+    if (Original == 0) {
+        return;
+    }
+    while (Wanted + 1 < Space && Replacement[Wanted] != '\0') {
+        Wanted++;
+    }
+    if (Wanted > Original) {
+        Wanted = Original;
+    }
+    RtlCopyMemory(Target, Replacement, Wanted);
+    Target[Wanted] = '\0';
+}
+
 static BOOLEAN HwidPatchStorageDescriptor(_In_ PIRP Irp, _In_ PHWID_PATCH_CONTEXT Context)
 {
     PIO_STACK_LOCATION Stack = IoGetCurrentIrpStackLocation(Irp);
@@ -1193,6 +1255,13 @@ static BOOLEAN HwidPatchStorageDescriptor(_In_ PIRP Irp, _In_ PHWID_PATCH_CONTEX
         return FALSE;
     }
     (VOID)RtlStringCchCopyNA((PCHAR)Descriptor + Offset, Space, Context->Serial, Space - 1);
+
+    HwidPatchDescriptorString(Descriptor, OutputLength, Descriptor->ProductIdOffset,
+                              Context->Model);
+    HwidPatchDescriptorString(Descriptor, OutputLength, Descriptor->ProductRevisionOffset,
+                              Context->Firmware);
+    HwidPatchDescriptorString(Descriptor, OutputLength, Descriptor->VendorIdOffset,
+                              Context->Vendor);
     return TRUE;
 }
 
@@ -1211,6 +1280,8 @@ static VOID HwidPatchSmartIdentify(_In_ PIRP Irp, _In_ PHWID_PATCH_CONTEXT Conte
         return;
     }
     HwidWriteAtaString(Output->bBuffer + 20, 20, Context->Serial);
+    HwidWriteAtaString(Output->bBuffer + 46, 8, Context->Firmware);
+    HwidWriteAtaString(Output->bBuffer + 54, 40, Context->Model);
 }
 
 static VOID HwidPatchAtaIdentify(_In_ PIRP Irp, _In_ PHWID_PATCH_CONTEXT Context)
@@ -1234,6 +1305,9 @@ static VOID HwidPatchAtaIdentify(_In_ PIRP Irp, _In_ PHWID_PATCH_CONTEXT Context
     }
     /* The dispatch path has already verified this is an IDENTIFY command. */
     HwidWriteAtaString((PUCHAR)Irp->AssociatedIrp.SystemBuffer + Offset + 20, 20, Context->Serial);
+    HwidWriteAtaString((PUCHAR)Irp->AssociatedIrp.SystemBuffer + Offset + 46, 8,
+                       Context->Firmware);
+    HwidWriteAtaString((PUCHAR)Irp->AssociatedIrp.SystemBuffer + Offset + 54, 40, Context->Model);
 }
 
 /*
@@ -1411,6 +1485,8 @@ static NTSTATUS HwidSpoofStorageQuery(_In_ PHWID_FILTER Filter, _In_ PIRP Irp)
     RtlZeroMemory(Context, sizeof(*Context));
     Context->Type = HwidPatchKindStorage;
     HwidLockedCopyDiskSerial(Filter->DiskNumber, Context->Serial);
+    HwidLockedCopyDiskIdentity(Filter->DiskNumber, Context->Model, Context->Firmware,
+                               Context->Vendor);
     if (HwidStringEmpty(Context->Serial)) {
         ExFreePoolWithTag(Context, HWID_TAG);
         return HwidPassThrough(Filter->Self, Irp);
@@ -1449,6 +1525,8 @@ static NTSTATUS HwidSpoofSmart(_In_ PHWID_FILTER Filter, _In_ PIRP Irp)
     RtlZeroMemory(Context, sizeof(*Context));
     Context->Type = HwidPatchKindSmart;
     HwidLockedCopyDiskSerial(Filter->DiskNumber, Context->Serial);
+    HwidLockedCopyDiskIdentity(Filter->DiskNumber, Context->Model, Context->Firmware,
+                               Context->Vendor);
     if (HwidStringEmpty(Context->Serial)) {
         ExFreePoolWithTag(Context, HWID_TAG);
         return HwidPassThrough(Filter->Self, Irp);
@@ -1481,6 +1559,8 @@ static NTSTATUS HwidSpoofAta(_In_ PHWID_FILTER Filter, _In_ PIRP Irp)
     RtlZeroMemory(Context, sizeof(*Context));
     Context->Type = HwidPatchKindAta;
     HwidLockedCopyDiskSerial(Filter->DiskNumber, Context->Serial);
+    HwidLockedCopyDiskIdentity(Filter->DiskNumber, Context->Model, Context->Firmware,
+                               Context->Vendor);
     if (HwidStringEmpty(Context->Serial)) {
         ExFreePoolWithTag(Context, HWID_TAG);
         return HwidPassThrough(Filter->Self, Irp);
@@ -2125,6 +2205,11 @@ static NTSTATUS HwidGetStatus(_Out_ PHWID_STATUS StatusReport)
     StatusReport->SmbiosBuildStatus = g_SmbiosBuildStatus;
     StatusReport->PhysSmbiosStatus = g_PhysSmbiosStatus;
     StatusReport->PhysSmbiosPatched = (ULONG)g_PhysSmbiosPatched;
+    StatusReport->PhysAnchorOffset = (ULONG)g_PhysAnchorOffset;
+    StatusReport->PhysTableLength = (ULONG)g_PhysTableLength;
+    StatusReport->PhysTableAddress =
+        ((ULONGLONG)(ULONG)g_PhysTableAddressHigh << 32) | (ULONG)g_PhysTableAddressLow;
+    StatusReport->PhysFirstBytes = (ULONG)g_PhysFirstBytes;
     for (ULONG Index = 0; Index < 4; Index++) {
         StatusReport->VolumeAttachStatus[Index] = g_VolumeAttachStatus[2 + Index];
     }
@@ -2333,11 +2418,17 @@ static NTSTATUS HwidPatchPhysicalSmbios(VOID)
     }
     MmUnmapIoSpace(LowMemory, 0x10000);
 
+    g_PhysTableLength = (LONG)TableLength;
+    g_PhysTableAddressLow = (LONG)(ULONG)(TableAddress & 0xFFFFFFFFULL);
+    g_PhysTableAddressHigh = (LONG)(ULONG)(TableAddress >> 32);
+
     if (Anchor == NULL || TableAddress == 0 || TableLength < 64 ||
         TableLength > 0x100000ULL || ServedLength > TableLength) {
         ExFreePoolWithTag(Served, HWID_TAG);
         return STATUS_INVALID_PARAMETER;
     }
+    /* Anchor is a pointer; record where it sat before the mapping goes away. */
+    g_PhysAnchorOffset = (LONG)(ULONG)((ULONG_PTR)Anchor & 0xFFFF);
 
     MappedLength = (SIZE_T)ROUND_TO_PAGES(TableLength);
     Physical.QuadPart = (LONGLONG)TableAddress;
@@ -2348,6 +2439,7 @@ static NTSTATUS HwidPatchPhysicalSmbios(VOID)
     }
 
     /* A real table starts with a structure header, never with the terminator. */
+    RtlCopyMemory(&g_PhysFirstBytes, Region, sizeof(ULONG));
     if (Region[0] == 0x7F || Region[1] < 4) {
         MmUnmapIoSpace(Region, MappedLength);
         ExFreePoolWithTag(Served, HWID_TAG);

@@ -173,6 +173,8 @@ std::string MakeBiosDate(Rng& rng)
     return buffer;
 }
 
+void FillDiskModels(Rng& rng, Identity& identity);
+
 Identity GenerateWithRng(uint64_t seed)
 {
     Identity identity;
@@ -219,6 +221,7 @@ Identity GenerateWithRng(uint64_t seed)
     for (std::string& serial : identity.diskSerials) {
         serial = rng.Chars(20, kSerialAlphabet);
     }
+    FillDiskModels(rng, identity);
     for (std::string& serial : identity.volumeSerials) {
         serial = rng.HexDigits(8);
     }
@@ -227,6 +230,33 @@ Identity GenerateWithRng(uint64_t seed)
     }
 
     return identity;
+}
+
+/*
+ * Model, firmware and vendor come from pools so every disk reads like a real
+ * device: an invented string with odd characters is easier to flag than a
+ * familiar one. Kept separate because a profile written by an older build has
+ * serials but no models, and those get filled in on load.
+ */
+void FillDiskModels(Rng& rng, Identity& identity)
+{
+    static const char *const kDiskVendors[] = {"ATA", "NVME", "SCSI", "SATA"};
+    static const char *const kDiskModels[] = {
+        "Samsung SSD 980 PRO 1TB", "WD Blue SN570 500GB", "Crucial CT500MX500SSD1",
+        "Kingston SA2000M8500G",   "Seagate ST1000DM010",  "Toshiba DT01ACA100",
+        "SK hynix HFM512GD3JX013N"};
+    static const char *const kFirmwarePrefixes[] = {"1B2Q", "2340", "M3CR", "S5Z4", "0301"};
+
+    for (size_t index = 0; index < identity.diskModels.size(); index++) {
+        identity.diskModels[index] = kDiskModels[rng.Below(static_cast<uint32_t>(
+            sizeof(kDiskModels) / sizeof(kDiskModels[0])))];
+        identity.diskVendors[index] = kDiskVendors[rng.Below(static_cast<uint32_t>(
+            sizeof(kDiskVendors) / sizeof(kDiskVendors[0])))];
+        identity.diskFirmwares[index] =
+            std::string(kFirmwarePrefixes[rng.Below(static_cast<uint32_t>(
+                sizeof(kFirmwarePrefixes) / sizeof(kFirmwarePrefixes[0])))]) +
+            rng.Chars(4, "0123456789ABCDEF");
+    }
 }
 
 std::string EscapeField(const std::string& text)
@@ -363,6 +393,9 @@ bool SaveIdentity(const std::wstring& path, const Identity& identity, std::wstri
     out << "[driver]\n";
     for (size_t index = 0; index < identity.diskSerials.size(); index++) {
         out << "disk_" << index << "=" << EscapeField(identity.diskSerials[index]) << "\n";
+        out << "disk_model_" << index << "=" << EscapeField(identity.diskModels[index]) << "\n";
+        out << "disk_fw_" << index << "=" << EscapeField(identity.diskFirmwares[index]) << "\n";
+        out << "disk_vendor_" << index << "=" << EscapeField(identity.diskVendors[index]) << "\n";
     }
     for (size_t index = 0; index < identity.volumeSerials.size(); index++) {
         out << "volume_" << index << "=" << EscapeField(identity.volumeSerials[index]) << "\n";
@@ -475,6 +508,9 @@ bool LoadIdentity(const std::wstring& path, Identity& identity, std::wstring& er
                 array[index] = value;
             };
             setIndexed("disk_", loaded.diskSerials);
+            setIndexed("disk_model_", loaded.diskModels);
+            setIndexed("disk_fw_", loaded.diskFirmwares);
+            setIndexed("disk_vendor_", loaded.diskVendors);
             setIndexed("volume_", loaded.volumeSerials);
             setIndexed("memory_", loaded.memorySerials);
         } else if (section == "network" && key == "adapter") {
@@ -516,6 +552,12 @@ bool LoadIdentity(const std::wstring& path, Identity& identity, std::wstring& er
         brace(loaded.hwProfileGuid);
         brace(loaded.sqmMachineId);
         brace(loaded.computerHardwareId);
+
+        /* Same story for disk model/firmware/vendor: older profiles carry
+           serials only, and a real model beside a fake serial is a tell. */
+        if (loaded.diskModels[0].empty()) {
+            FillDiskModels(extra, loaded);
+        }
     }
 
     identity = std::move(loaded);

@@ -108,6 +108,15 @@ typedef struct _HWID_CONFIG {
      * 0xFFFFFFFF when the location could not be resolved, and the driver then
      * leaves that volume alone instead of guessing.
      */
+    /*
+     * What the disk calls itself. A spoofed serial under a real model name is
+     * a fingerprint of the spoofer, so model, firmware revision and vendor
+     * travel with the serial and are rewritten in the same descriptor.
+     */
+    CHAR DiskModel[HWID_MAX_DISKS][32];
+    CHAR DiskFirmware[HWID_MAX_DISKS][16];
+    CHAR DiskVendor[HWID_MAX_DISKS][16];
+
     ULONG VolumeDisk[HWID_MAX_VOLUMES];
     ULONG VolumePartition[HWID_MAX_VOLUMES];
     ULONGLONG VolumeOffset[HWID_MAX_VOLUMES];
@@ -157,6 +166,12 @@ typedef struct _HWID_STATUS {
        serves the board's real SMBIOS. */
     LONG PhysSmbiosStatus;
     ULONG PhysSmbiosPatched;
+    /* What the physical table walk found: entry point offset in the 64K BIOS
+       area, the table it names, and the first bytes read from it. */
+    ULONG PhysAnchorOffset;
+    ULONG PhysTableLength;
+    ULONGLONG PhysTableAddress;
+    ULONG PhysFirstBytes;
     /* Last attach result per disk: 0 means attached, anything else is the
        status IoGetDeviceObjectPointer / object creation returned. */
     ULONG DiskAttachStatus[4];

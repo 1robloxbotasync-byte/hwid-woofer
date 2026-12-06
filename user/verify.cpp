@@ -54,6 +54,33 @@ std::wstring ReadDiskSerial(HANDLE device)
     return util::ToWide(util::TrimAscii(text));
 }
 
+/* ProductRevisionOffset is the firmware revision the disk reports. */
+std::wstring ReadDiskFirmware(HANDLE device)
+{
+    STORAGE_PROPERTY_QUERY query{};
+    query.PropertyId = StorageDeviceProperty;
+    query.QueryType = PropertyStandardQuery;
+
+    std::vector<uint8_t> buffer(4096, 0);
+    DWORD returned = 0;
+    if (!DeviceIoControl(device, IOCTL_STORAGE_QUERY_PROPERTY, &query, sizeof(query),
+                         buffer.data(), static_cast<DWORD>(buffer.size()), &returned, nullptr)) {
+        return L"";
+    }
+    if (returned < sizeof(STORAGE_DEVICE_DESCRIPTOR)) {
+        return L"";
+    }
+    const auto* descriptor = reinterpret_cast<const STORAGE_DEVICE_DESCRIPTOR*>(buffer.data());
+    if (descriptor->ProductRevisionOffset == 0 ||
+        descriptor->ProductRevisionOffset >= returned) {
+        return L"";
+    }
+    const char* revision =
+        reinterpret_cast<const char*>(buffer.data()) + descriptor->ProductRevisionOffset;
+    const size_t limit = returned - descriptor->ProductRevisionOffset;
+    return util::ToWide(util::TrimAscii(std::string(revision, strnlen(revision, limit))));
+}
+
 std::wstring ReadDiskModel(HANDLE device)
 {
     STORAGE_PROPERTY_QUERY query{};
@@ -346,6 +373,7 @@ std::vector<DiskSerialInfo> Verifier::Disks()
         info.index = index;
         info.present = true;
         info.model = ReadDiskModel(device);
+        info.firmware = ReadDiskFirmware(device);
         info.serial = ReadDiskSerial(device);
         CloseHandle(device);
         disks.push_back(std::move(info));
@@ -510,6 +538,33 @@ bool Verifier::Compare(const Identity& identity, std::vector<std::wstring>& prob
             noteProfile(label, expected);
         } else {
             noteReal(label, disk.serial);
+        }
+
+        /* A spoofed serial under the real model name is a fingerprint of the
+           spoofer, so model and firmware are checked too. */
+        if (disk.index >= 0 && static_cast<size_t>(disk.index) < identity.diskModels.size()) {
+            const std::wstring wantedModel =
+                util::ToWide(identity.diskModels[static_cast<size_t>(disk.index)]);
+            const std::wstring wantedFirmware =
+                util::ToWide(identity.diskFirmwares[static_cast<size_t>(disk.index)]);
+            if (!disk.model.empty() && !wantedModel.empty()) {
+                const std::wstring modelLabel =
+                    L"disk " + std::to_wstring(disk.index) + L" model";
+                if (util::SameId(disk.model, wantedModel)) {
+                    noteProfile(modelLabel, wantedModel);
+                } else {
+                    noteReal(modelLabel, disk.model);
+                }
+            }
+            if (!disk.firmware.empty() && !wantedFirmware.empty()) {
+                const std::wstring firmwareLabel =
+                    L"disk " + std::to_wstring(disk.index) + L" firmware";
+                if (util::SameId(disk.firmware, wantedFirmware)) {
+                    noteProfile(firmwareLabel, wantedFirmware);
+                } else {
+                    noteReal(firmwareLabel, disk.firmware);
+                }
+            }
         }
 
         /* IDENTIFY DEVICE is a second, independent path to the same serial. */

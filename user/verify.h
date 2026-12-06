@@ -10,6 +10,7 @@
 struct DiskSerialInfo {
     int index = -1;
     std::wstring model;
+    std::wstring firmware;
     std::wstring serial;
     bool present = false;
 };
