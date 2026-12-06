@@ -870,30 +870,64 @@ bool RemoveTask(const wchar_t* name, std::wstring& error)
     return true;
 }
 
+/* ANSI text, because cmd.exe reads a launcher that way. */
+bool WriteLauncherFile(const std::wstring& path, const std::wstring& text, std::wstring& error)
+{
+    const int needed = WideCharToMultiByte(CP_ACP, 0, text.c_str(),
+                                           static_cast<int>(text.size()), nullptr, 0, nullptr,
+                                           nullptr);
+    if (needed <= 0) {
+        error = L"Cannot encode the launcher";
+        return false;
+    }
+    std::vector<uint8_t> bytes(static_cast<size_t>(needed));
+    (void)WideCharToMultiByte(CP_ACP, 0, text.c_str(), static_cast<int>(text.size()),
+                              reinterpret_cast<char*>(bytes.data()), needed, nullptr, nullptr);
+    if (!util::WriteAllBytes(path, bytes)) {
+        error = L"Cannot write " + path;
+        return false;
+    }
+    return true;
+}
+
 bool InstallTask(const std::wstring& executable, const wchar_t* name, const wchar_t* description,
                  const std::wstring& arguments, std::wstring& error)
 {
+    UNREFERENCED_PARAMETER(description);
+
     if (!util::FileExists(executable)) {
         error = L"Task target is missing: " + executable;
         return false;
     }
 
-    const std::wstring file = TempFilePath(L"hwidspoof-task.xml");
-    if (!util::WriteAllBytes(file, BuildBootTaskXml(executable, description, arguments))) {
-        error = L"Cannot write the task definition to " + file;
+    /*
+     * Two dead ends shape this. schtasks /TR cannot carry a quoted executable
+     * path inside its own quoted argument, and a task XML cannot express a
+     * principal that both runs as SYSTEM and starts from a boot trigger: the
+     * schema rejects ServiceAccount, and a principal without LogonType is
+     * stored as InteractiveToken, which never starts without a session.
+     *
+     * A launcher at a space-free path solves the first. Creating the task with
+     * /RU SYSTEM /RL HIGHEST through schtasks (not /XML) makes the scheduler
+     * itself write the service-account principal, which is what a boot trigger
+     * needs.
+     */
+    const std::wstring launcher =
+        util::JoinPath(L"C:\\ProgramData", std::wstring(name) + L".cmd");
+    const std::wstring body = L"@echo off\r\n\"" + executable + L"\" " + arguments + L"\r\n";
+    if (!WriteLauncherFile(launcher, body, error)) {
         return false;
     }
 
     const std::wstring command = L"schtasks.exe /Create /F /TN \"" + std::wstring(name) +
-                                 L"\" /XML \"" + file + L"\"";
+                                 L"\" /SC ONSTART /RU SYSTEM /RL HIGHEST /DELAY 0000:15 /TR \"" +
+                                 launcher + L"\"";
     DWORD code = 0;
-    const bool launched = RunTool(command, code, error);
-    DeleteFileW(file.c_str());
-    if (!launched) {
+    if (!RunTool(command, code, error)) {
         return false;
     }
     if (code != 0) {
-        error = L"schtasks /Create /XML failed with exit code " + std::to_wstring(code);
+        error = L"schtasks /Create failed with exit code " + std::to_wstring(code);
         return false;
     }
     if (!TaskInstalled(name)) {
