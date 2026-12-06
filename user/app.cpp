@@ -8,6 +8,8 @@
 
 #include "../shared/hwid_ioctl.h"
 
+#include <winioctl.h>
+
 #include <algorithm>
 #include <cstdio>
 #include <string>
@@ -243,6 +245,77 @@ void CopyText(char* destination, size_t capacity, const std::string& source)
     destination[length] = '\0';
 }
 
+/*
+ * Partition number (1-based, matching \Device\Harddisk<N>\Partition<M>) for
+ * the partition that starts at Offset on Disk, or 0 when it cannot be read.
+ */
+ULONG FindPartitionNumber(ULONG Disk, LONGLONG Offset)
+{
+    wchar_t path[32];
+    swprintf_s(path, L"\\\\.\\PhysicalDrive%lu", Disk);
+
+    HANDLE disk = CreateFileW(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                              OPEN_EXISTING, 0, nullptr);
+    if (disk == INVALID_HANDLE_VALUE) {
+        return 0;
+    }
+
+    std::vector<BYTE> buffer(4096);
+    DWORD returned = 0;
+    ULONG number = 0;
+    if (DeviceIoControl(disk, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, nullptr, 0, buffer.data(),
+                        static_cast<DWORD>(buffer.size()), &returned, nullptr)) {
+        const auto* layout = reinterpret_cast<PDRIVE_LAYOUT_INFORMATION_EX>(buffer.data());
+        for (ULONG index = 0; index < layout->PartitionCount; ++index) {
+            if (layout->PartitionEntry[index].StartingOffset.QuadPart == Offset) {
+                number = index + 1;
+                break;
+            }
+        }
+    }
+    CloseHandle(disk);
+    return number;
+}
+
+/*
+ * Resolve where each drive letter actually sits. The driver needs this to put
+ * the spoofed serial into the boot-sector read that mountmgr and the file
+ * system use to stamp the volume; without it the serial is cached before any
+ * filter can reach it.
+ */
+void FillVolumeLocations(HWID_CONFIG& config)
+{
+    for (ULONG index = 0; index < HWID_MAX_VOLUMES; ++index) {
+        config.VolumeDisk[index] = 0xFFFFFFFFUL;
+        config.VolumePartition[index] = 0;
+        config.VolumeOffset[index] = 0;
+    }
+
+    for (ULONG index = 0; index < HWID_MAX_VOLUMES; ++index) {
+        wchar_t root[8];
+        swprintf_s(root, L"%c:\\", static_cast<wchar_t>(L'A' + index));
+
+        HANDLE volume = CreateFileW(root, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                   OPEN_EXISTING, 0, nullptr);
+        if (volume == INVALID_HANDLE_VALUE) {
+            continue;
+        }
+
+        VOLUME_DISK_EXTENTS extents{};
+        DWORD returned = 0;
+        if (DeviceIoControl(volume, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, nullptr, 0, &extents,
+                            sizeof(extents), &returned, nullptr) &&
+            extents.NumberOfDiskExtents >= 1) {
+            const LONGLONG offset = extents.Extents[0].StartingOffset.QuadPart;
+            config.VolumeDisk[index] = extents.Extents[0].DiskNumber;
+            config.VolumeOffset[index] = offset;
+            config.VolumePartition[index] = FindPartitionNumber(extents.Extents[0].DiskNumber,
+                                                                offset);
+        }
+        CloseHandle(volume);
+    }
+}
+
 HWID_CONFIG BuildConfig(const Identity& identity, const Options& options)
 {
     HWID_CONFIG config{};
@@ -304,6 +377,7 @@ HWID_CONFIG BuildConfig(const Identity& identity, const Options& options)
              identity.chassisManufacturer);
     CopyText(config.ChassisVersion, sizeof(config.ChassisVersion), identity.chassisVersion);
 
+    FillVolumeLocations(config);
     return config;
 }
 
@@ -454,6 +528,8 @@ int DoStatus(const Options& options)
     util::Logf(util::Level::Info, L"  volume VPB         %lu of %lu usable", status.VolumeVpb,
                status.VolumeFilters);
     util::Logf(util::Level::Info, L"  smbios reapplies   %lu (boot self-repair)", status.SmbiosReapplies);
+    util::Logf(util::Level::Info, L"  self-repair passes %lu", status.BootRuns);
+    util::Logf(util::Level::Info, L"  boot sectors       %lu patched", status.BootSectorsPatched);
     return 0;
 }
 

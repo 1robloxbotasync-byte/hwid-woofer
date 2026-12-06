@@ -50,6 +50,7 @@ typedef struct _HWID_FILTER {
     PDEVICE_OBJECT Lower;
     HWID_FILTER_KIND Kind;
     ULONG DiskNumber;
+    ULONG Partition;
     ULONG VolumeIndex;
     /*
      * Volume Parameter Block of the device this filter sits on. A query
@@ -110,15 +111,16 @@ static BOOLEAN g_VolumeAttached[HWID_MAX_VOLUMES];
 /*
  * Boot-time self-repair. The driver loads before mssmbios publishes
  * SMBiosData, so a rebuild attempted in DriverEntry has nothing to read and
- * the real table wins. A timer queues a passive work item that re-attaches to
- * whatever has appeared (USB disks, mounted volumes) and rewrites the table
- * once it exists.
+ * the real table wins. A system thread keeps re-attaching to whatever has
+ * appeared (USB disks, freshly mounted volumes) and rewrites the table once it
+ * exists. A thread is used rather than an I/O timer because the timer never
+ * fired on this build, and an unobserved timer is impossible to debug.
  */
-static PIO_WORKITEM g_BootWorkItem;
-static volatile LONG g_BootWorkQueued;
-static volatile LONG g_TimerTicks;
+static KEVENT g_AutoStop;
+static PETHREAD g_AutoThread;
+static volatile LONG g_BootRuns;
 static volatile LONG g_SmbiosReapplies;
-static ULONG g_TimerSmbiosPasses;
+static volatile LONG g_BootSectorsPatched;
 
 /* Query counters, reported through HWID_IOCTL_GET_STATUS. */
 static volatile LONG g_VolumeQueries;
@@ -128,6 +130,8 @@ static volatile LONG g_VolumeSkipped;
 static volatile LONG g_DiskQueries;
 static volatile LONG g_DiskPatched;
 
+static NTSTATUS HwidSpoofBootSector(_In_ struct _HWID_FILTER *Filter, _In_ PIRP Irp);
+static VOID HwidCaptureOriginalSmbios(VOID);
 static NTSTATUS HwidWriteSmbiosValue(_In_reads_bytes_(Length) PVOID Data, ULONG Length);
 static VOID HwidDropPatchedSmbios(_In_ BOOLEAN RestoreOriginal);
 static NTSTATUS HwidSavePersistedConfig(VOID);
@@ -1285,6 +1289,10 @@ static NTSTATUS HwidFilterDispatch(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP I
         return HwidPassThrough(DeviceObject, Irp);
     }
 
+    if (Stack->MajorFunction == IRP_MJ_READ && Filter->Kind != HwidFilterVolume) {
+        return HwidSpoofBootSector(Filter, Irp);
+    }
+
     if (Stack->MajorFunction == IRP_MJ_DEVICE_CONTROL ||
         Stack->MajorFunction == IRP_MJ_INTERNAL_DEVICE_CONTROL) {
         ULONG Code = Stack->Parameters.DeviceIoControl.IoControlCode;
@@ -1314,6 +1322,7 @@ static NTSTATUS HwidAttachFilter(
     _In_z_ PCWSTR TargetName,
     _In_ HWID_FILTER_KIND Kind,
     _In_ ULONG DiskNumber,
+    _In_ ULONG Partition,
     _In_ ULONG VolumeIndex)
 {
     UNICODE_STRING Name;
@@ -1352,6 +1361,7 @@ static NTSTATUS HwidAttachFilter(
     RtlZeroMemory(Entry, sizeof(*Entry));
     Entry->Kind = Kind;
     Entry->DiskNumber = DiskNumber;
+    Entry->Partition = Partition;
     Entry->VolumeIndex = VolumeIndex;
     Entry->Self = FilterDevice;
     Entry->Vpb = (Kind == HwidFilterVolume) ? Target->Vpb : NULL;
@@ -1397,7 +1407,7 @@ static VOID HwidAttachAll(VOID)
         if (!g_DiskAttached[Disk]) {
             (VOID)RtlStringCchPrintfW(NameBuffer, RTL_NUMBER_OF(NameBuffer),
                                       L"\\Device\\Harddisk%lu\\DR0", Disk);
-            if (NT_SUCCESS(HwidAttachFilter(NameBuffer, HwidFilterDisk, Disk, 0))) {
+            if (NT_SUCCESS(HwidAttachFilter(NameBuffer, HwidFilterDisk, Disk, 0, 0))) {
                 g_DiskAttached[Disk] = TRUE;
             }
         }
@@ -1408,7 +1418,8 @@ static VOID HwidAttachAll(VOID)
                 (VOID)RtlStringCchPrintfW(NameBuffer, RTL_NUMBER_OF(NameBuffer),
                                           L"\\Device\\Harddisk%lu\\Partition%lu", Disk,
                                           Partition);
-                if (NT_SUCCESS(HwidAttachFilter(NameBuffer, HwidFilterPartition, Disk, 0))) {
+                if (NT_SUCCESS(HwidAttachFilter(NameBuffer, HwidFilterPartition, Disk,
+                                                 Partition, 0))) {
                     any = TRUE;
                 }
             }
@@ -1428,7 +1439,7 @@ static VOID HwidAttachAll(VOID)
         DriveBuffer[6] = L'\0';
 
         if (!g_VolumeAttached[Letter] &&
-            NT_SUCCESS(HwidAttachFilter(DriveBuffer, HwidFilterVolume, 0, Letter))) {
+            NT_SUCCESS(HwidAttachFilter(DriveBuffer, HwidFilterVolume, 0, 0, Letter))) {
             g_VolumeAttached[Letter] = TRUE;
         }
     }
@@ -1468,53 +1479,191 @@ static VOID HwidApplyVolumeSerials(VOID)
     KeReleaseSpinLock(&g_FilterLock, OldIrql);
 }
 
-static VOID HwidBootWork(_In_ PDEVICE_OBJECT DeviceObject, _In_ PVOID Context)
+/* Snapshot the firmware table once mssmbios has published it. */
+static VOID HwidCaptureOriginalSmbios(VOID)
 {
-    ULONG Tick;
+    PVOID Data = NULL;
+    ULONG DataLength = 0;
+    ULONG ValueType = 0;
+    NTSTATUS Status;
 
-    UNREFERENCED_PARAMETER(DeviceObject);
-    UNREFERENCED_PARAMETER(Context);
-
-    HwidAttachAll();
-    HwidApplyVolumeSerials();
-
-    Tick = (ULONG)g_TimerTicks;
-    if (Tick > 0 && Tick <= 8) {
-        PHWID_CONFIG Snapshot =
-            ExAllocatePool2(POOL_FLAG_PAGED, sizeof(*Snapshot), HWID_TAG);
-        if (Snapshot != NULL) {
-            HwidCopyConfigOut(Snapshot);
-            if ((Snapshot->Flags & HWID_CFG_SMBIOS) != 0) {
-                if (NT_SUCCESS(HwidBuildSmbiosImage(Snapshot))) {
-                    (VOID)InterlockedIncrement(&g_SmbiosReapplies);
-                }
-                (VOID)HwidWriteHardwareBios(Snapshot);
-            }
-            ExFreePoolWithTag(Snapshot, HWID_TAG);
+    if (g_OriginalSmbios != NULL) {
+        return;
+    }
+    Status = HwidReadRegistryValue(HwidSmbiosKeyPath, L"SMBiosData", &Data, &DataLength,
+                                   &ValueType);
+    if (!NT_SUCCESS(Status) || ValueType != REG_BINARY || DataLength > HWID_SMBIOS_MAX ||
+        Data == NULL) {
+        if (Data != NULL) {
+            ExFreePoolWithTag(Data, HWID_TAG);
         }
+        return;
     }
 
-    InterlockedExchange(&g_BootWorkQueued, 0);
+    if (g_SmbiosLockReady) {
+        ExAcquireResourceExclusiveLite(&g_SmbiosLock, TRUE);
+    }
+    if (g_OriginalSmbios == NULL) {
+        g_OriginalSmbios = (PUCHAR)Data;
+        g_OriginalSmbiosLength = DataLength;
+        Data = NULL;
+    }
+    if (g_SmbiosLockReady) {
+        ExReleaseResourceLite(&g_SmbiosLock);
+    }
+    if (Data != NULL) {
+        ExFreePoolWithTag(Data, HWID_TAG);
+    }
 }
 
-static VOID HwidTimerRoutine(_In_ PDEVICE_OBJECT DeviceObject, _In_ PVOID Context)
+/*
+ * The boot sector read. mountmgr and the file system take the volume serial
+ * from the NTFS boot sector (offset 0x48) they read off the disk, and cache it
+ * for the life of the mount, so writing the VPB afterwards is too late. The
+ * serial is placed in the read itself, matched by disk and byte offset against
+ * the location the user mode side resolved for each drive letter.
+ */
+typedef struct _HWID_BOOT_JOB {
+    PUCHAR Buffer;
+    ULONG Serial;
+} HWID_BOOT_JOB, *PHWID_BOOT_JOB;
+
+static BOOLEAN HwidLockedBootSerial(_In_ ULONG Disk, _In_ ULONG Partition, _In_ LONGLONG Offset,
+                                    _Out_ PULONG Serial)
 {
-    const LONG Tick = InterlockedIncrement(&g_TimerTicks);
+    KIRQL OldIrql;
+    BOOLEAN Found = FALSE;
+
+    KeAcquireSpinLock(&g_ConfigLock, &OldIrql);
+    for (ULONG Index = 0; Index < HWID_MAX_VOLUMES; Index++) {
+        if (g_Config.VolumeDisk[Index] == 0xFFFFFFFFUL ||
+            g_Config.VolumeDisk[Index] != Disk ||
+            HwidStringEmpty(g_Config.VolumeSerial[Index])) {
+            continue;
+        }
+        if (Partition != 0) {
+            if (g_Config.VolumePartition[Index] != Partition) {
+                continue;
+            }
+            if (Offset != 0 && (ULONGLONG)Offset != g_Config.VolumeOffset[Index]) {
+                continue;
+            }
+        } else if ((ULONGLONG)Offset != g_Config.VolumeOffset[Index]) {
+            continue;
+        }
+        if (HwidParseVolumeSerial(g_Config.VolumeSerial[Index], Serial)) {
+            Found = TRUE;
+        }
+        break;
+    }
+    KeReleaseSpinLock(&g_ConfigLock, OldIrql);
+    return Found;
+}
+
+static NTSTATUS HwidBootSectorCompletion(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Irp,
+                                         _In_ PVOID Context)
+{
+    PHWID_BOOT_JOB Job = (PHWID_BOOT_JOB)Context;
 
     UNREFERENCED_PARAMETER(DeviceObject);
+
+    if (NT_SUCCESS(Irp->IoStatus.Status) && Irp->IoStatus.Information >= 0x50 &&
+        Job->Buffer != NULL) {
+        *(PULONG)(Job->Buffer + 0x48) = Job->Serial;
+        (VOID)InterlockedIncrement(&g_BootSectorsPatched);
+    }
+
+    ExFreePoolWithTag(Job, HWID_TAG);
+    if (Irp->PendingReturned) {
+        IoMarkIrpPending(Irp);
+    }
+    return STATUS_SUCCESS;
+}
+
+static NTSTATUS HwidSpoofBootSector(_In_ PHWID_FILTER Filter, _In_ PIRP Irp)
+{
+    PIO_STACK_LOCATION Stack = IoGetCurrentIrpStackLocation(Irp);
+    LONGLONG Offset = Stack->Parameters.Read.ByteOffset.QuadPart;
+    ULONG Serial = 0;
+    PUCHAR Buffer = NULL;
+    PHWID_BOOT_JOB Job;
+
+    if (Stack->Parameters.Read.Length < 512 || (Offset & 0x1FF) != 0) {
+        return HwidPassThrough(Filter->Self, Irp);
+    }
+    if (!HwidLockedBootSerial(Filter->DiskNumber, Filter->Partition, Offset, &Serial)) {
+        return HwidPassThrough(Filter->Self, Irp);
+    }
+
+    if (Irp->MdlAddress != NULL) {
+        Buffer = (PUCHAR)MmGetSystemAddressForMdlSafe(Irp->MdlAddress, NormalPagePriority);
+    } else if (Irp->AssociatedIrp.SystemBuffer != NULL) {
+        Buffer = (PUCHAR)Irp->AssociatedIrp.SystemBuffer;
+    } else if (Irp->UserBuffer != NULL && Irp->RequestorMode == KernelMode) {
+        Buffer = (PUCHAR)Irp->UserBuffer;
+    }
+    if (Buffer == NULL) {
+        return HwidPassThrough(Filter->Self, Irp);
+    }
+
+    Job = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*Job), HWID_TAG);
+    if (Job == NULL) {
+        return HwidPassThrough(Filter->Self, Irp);
+    }
+    Job->Buffer = Buffer;
+    Job->Serial = Serial;
+
+    IoCopyCurrentIrpStackLocationToNext(Irp);
+    IoSetCompletionRoutine(Irp, HwidBootSectorCompletion, Job, TRUE, TRUE, TRUE);
+    return IoCallDriver(Filter->Lower, Irp);
+}
+
+static VOID HwidAutoWorker(_In_ PVOID Context)
+{
+    LARGE_INTEGER Delay;
+    ULONG Pass = 0;
+
     UNREFERENCED_PARAMETER(Context);
 
-    if (g_BootWorkItem == NULL) {
-        return;
+    for (;;) {
+        const LONG Seconds = (Pass < 20) ? 1 : ((Pass < 60) ? 3 : 30);
+        Delay.QuadPart = -((LONGLONG)Seconds * 10000000LL);
+        if (KeWaitForSingleObject(&g_AutoStop, Executive, KernelMode, FALSE, &Delay) !=
+            STATUS_TIMEOUT) {
+            break;
+        }
+
+        HwidAttachAll();
+        HwidApplyVolumeSerials();
+
+        if (g_OriginalSmbios == NULL) {
+            HwidCaptureOriginalSmbios();
+        }
+        /*
+         * Rebuild while the boot is still settling: the table is regenerated
+         * by whoever publishes last, so a few passes are needed. Three good
+         * rebuilds is enough; after that only the attach passes keep running.
+         */
+        if (Pass < 30 && g_SmbiosReapplies < 3 && g_OriginalSmbios != NULL) {
+            PHWID_CONFIG Snapshot =
+                ExAllocatePool2(POOL_FLAG_PAGED, sizeof(*Snapshot), HWID_TAG);
+            if (Snapshot != NULL) {
+                HwidCopyConfigOut(Snapshot);
+                if ((Snapshot->Flags & HWID_CFG_SMBIOS) != 0) {
+                    if (NT_SUCCESS(HwidBuildSmbiosImage(Snapshot))) {
+                        (VOID)InterlockedIncrement(&g_SmbiosReapplies);
+                    }
+                    (VOID)HwidWriteHardwareBios(Snapshot);
+                }
+                ExFreePoolWithTag(Snapshot, HWID_TAG);
+            }
+        }
+
+        (VOID)InterlockedIncrement(&g_BootRuns);
+        Pass++;
     }
-    /* Every 15 s for the first two minutes, then once every ten. */
-    if (Tick > 8 && (Tick % 40) != 0) {
-        return;
-    }
-    if (InterlockedCompareExchange(&g_BootWorkQueued, 1, 0) != 0) {
-        return;
-    }
-    IoQueueWorkItem(g_BootWorkItem, HwidBootWork, DelayedWorkQueue, NULL);
+
+    PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
 static VOID HwidDetachAll(VOID)
@@ -1606,6 +1755,8 @@ static NTSTATUS HwidGetStatus(_Out_ PHWID_STATUS StatusReport)
     StatusReport->DiskQueries = (ULONG)g_DiskQueries;
     StatusReport->DiskPatched = (ULONG)g_DiskPatched;
     StatusReport->SmbiosReapplies = (ULONG)g_SmbiosReapplies;
+    StatusReport->BootRuns = (ULONG)g_BootRuns;
+    StatusReport->BootSectorsPatched = (ULONG)g_BootSectorsPatched;
 
     KeAcquireSpinLock(&g_ConfigLock, &OldIrql);
     StatusReport->ConfigVersion = g_Config.Version;
@@ -1819,17 +1970,12 @@ static VOID HwidDriverUnload(_In_ PDRIVER_OBJECT DriverObject)
 
     UNREFERENCED_PARAMETER(DriverObject);
 
-    /* Stop the timer before anything it touches goes away. */
-    if (g_ControlDevice != NULL) {
-        IoStopTimer(g_ControlDevice);
-    }
-    for (int wait = 0; wait < 200 && InterlockedCompareExchange(&g_BootWorkQueued, 0, 0) != 0;
-         wait++) {
-        KeStallExecutionProcessor(1000);
-    }
-    if (g_BootWorkItem != NULL) {
-        IoFreeWorkItem(g_BootWorkItem);
-        g_BootWorkItem = NULL;
+    /* Stop the self-repair thread before anything it touches goes away. */
+    KeSetEvent(&g_AutoStop, IO_NO_INCREMENT, FALSE);
+    if (g_AutoThread != NULL) {
+        (VOID)KeWaitForSingleObject(g_AutoThread, Executive, KernelMode, FALSE, NULL);
+        ObDereferenceObject(g_AutoThread);
+        g_AutoThread = NULL;
     }
 
     HwidDetachAll();
@@ -1921,19 +2067,7 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING Regi
      * Snapshot the firmware table. Every rebuild copies this, so the value
      * on disk can always be put back byte for byte.
      */
-    {
-        PVOID Data = NULL;
-        ULONG DataLength = 0;
-        ULONG ValueType = 0;
-        Status = HwidReadRegistryValue(HwidSmbiosKeyPath, L"SMBiosData", &Data, &DataLength,
-                                       &ValueType);
-        if (NT_SUCCESS(Status) && ValueType == REG_BINARY && DataLength <= HWID_SMBIOS_MAX) {
-            g_OriginalSmbios = (PUCHAR)Data;
-            g_OriginalSmbiosLength = DataLength;
-        } else if (Data != NULL) {
-            ExFreePoolWithTag(Data, HWID_TAG);
-        }
-    }
+    HwidCaptureOriginalSmbios();
 
     /*
      * Perma mode: the service is AUTO_START, so the configuration written by
@@ -1958,15 +2092,20 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING Regi
     HwidApplyVolumeSerials();
 
     /*
-     * Start the self-repair timer last: it is what makes the identity survive
+     * Start the self-repair thread last: it is what makes the identity survive
      * the boot, because both mssmbios and USB enumeration happen after this
-     * entry point runs.
+     * entry point runs. Failing to start it leaves the driver fully usable for
+     * the session, so the error is not fatal.
      */
+    KeInitializeEvent(&g_AutoStop, NotificationEvent, FALSE);
     {
-        g_BootWorkItem = IoAllocateWorkItem(g_ControlDevice);
-        if (g_BootWorkItem != NULL) {
-            IoInitializeTimer(g_ControlDevice, HwidTimerRoutine, NULL);
-            IoStartTimer(g_ControlDevice);
+        HANDLE ThreadHandle = NULL;
+        Status = PsCreateSystemThread(&ThreadHandle, THREAD_ALL_ACCESS, NULL, NULL, NULL,
+                                      HwidAutoWorker, NULL);
+        if (NT_SUCCESS(Status)) {
+            (VOID)ObReferenceObjectByHandle(ThreadHandle, THREAD_ALL_ACCESS, NULL, KernelMode,
+                                            (PVOID *)&g_AutoThread, NULL);
+            ZwClose(ThreadHandle);
         }
     }
 

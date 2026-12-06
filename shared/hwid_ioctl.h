@@ -14,7 +14,7 @@
  */
 
 #define HWID_DRIVER_VERSION       0x00010000UL
-#define HWID_CONFIG_VERSION       1UL
+#define HWID_CONFIG_VERSION       2UL
 
 #define HWID_MAX_DISKS            32
 #define HWID_MAX_SERIAL_LEN       64
@@ -84,6 +84,17 @@ typedef struct _HWID_CONFIG {
 
     CHAR ChassisManufacturer[HWID_MAX_TEXT_LEN];
     CHAR ChassisVersion[HWID_MAX_TEXT_LEN];
+
+    /*
+     * Where each configured volume actually lives on the machine. mountmgr
+     * stamps the VPB serial from the NTFS boot sector it reads through the
+     * disk stack, so the serial has to be correct in that read. VolumeDisk is
+     * 0xFFFFFFFF when the location could not be resolved, and the driver then
+     * leaves that volume alone instead of guessing.
+     */
+    ULONG VolumeDisk[HWID_MAX_VOLUMES];
+    ULONG VolumePartition[HWID_MAX_VOLUMES];
+    ULONGLONG VolumeOffset[HWID_MAX_VOLUMES];
 } HWID_CONFIG, *PHWID_CONFIG;
 
 typedef struct _HWID_STATUS {
@@ -116,6 +127,8 @@ typedef struct _HWID_STATUS {
        have run (the firmware table is republished after the driver loads). */
     ULONG VolumeVpb;
     ULONG SmbiosReapplies;
+    ULONG BootRuns;
+    ULONG BootSectorsPatched;
 } HWID_STATUS, *PHWID_STATUS;
 
 #endif /* HWID_IOCTL_H */

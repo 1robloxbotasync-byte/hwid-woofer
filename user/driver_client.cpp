@@ -10,6 +10,13 @@ namespace {
 
 constexpr wchar_t kServiceName[] = HWID_SERVICE_NAME;
 constexpr wchar_t kServiceDisplayName[] = L"Storage Helper Filter";
+/*
+ * Load order matters more than anything else here: the boot sector that
+ * carries each volume serial is read and cached when volumes mount, so the
+ * filter has to be in the disk stack before that happens. Boot Bus Extender
+ * is the earliest group a filter like this can sit in.
+ */
+constexpr wchar_t kBootGroup[] = L"Boot Bus Extender";
 
 struct ScHandle {
     SC_HANDLE handle = nullptr;
@@ -191,7 +198,7 @@ bool DriverClient::InstallAndStart(const std::wstring& driverPath, DWORD startTy
         scm.handle, kServiceName, kServiceDisplayName,
         SERVICE_START | SERVICE_STOP | SERVICE_QUERY_STATUS | SERVICE_CHANGE_CONFIG | DELETE,
         SERVICE_KERNEL_DRIVER, SERVICE_DEMAND_START, SERVICE_ERROR_NORMAL,
-        imagePath.c_str(), nullptr, nullptr, nullptr, nullptr, nullptr);
+        imagePath.c_str(), kBootGroup, nullptr, nullptr, nullptr, nullptr);
 
     if (service.handle == nullptr) {
         const DWORD createError = GetLastError();
@@ -209,7 +216,7 @@ bool DriverClient::InstallAndStart(const std::wstring& driverPath, DWORD startTy
         }
 
         if (!ChangeServiceConfigW(service.handle, SERVICE_NO_CHANGE, SERVICE_DEMAND_START,
-                                  SERVICE_NO_CHANGE, imagePath.c_str(), nullptr, nullptr,
+                                  SERVICE_NO_CHANGE, imagePath.c_str(), kBootGroup, nullptr,
                                   nullptr, nullptr, nullptr, nullptr)) {
             error = L"ChangeServiceConfig failed: " + util::FormatWin32Error(GetLastError());
             return false;
@@ -340,7 +347,7 @@ bool DriverClient::StageForNextBoot(const std::wstring& driverPath, const HWID_C
         scm.handle, kServiceName, kServiceDisplayName,
         SERVICE_START | SERVICE_STOP | SERVICE_QUERY_STATUS | SERVICE_CHANGE_CONFIG | DELETE,
         SERVICE_KERNEL_DRIVER, SERVICE_AUTO_START, SERVICE_ERROR_NORMAL, imagePath.c_str(),
-        nullptr, nullptr, nullptr, nullptr, nullptr);
+        kBootGroup, nullptr, nullptr, nullptr, nullptr);
 
     if (service.handle == nullptr) {
         const DWORD createError = GetLastError();
@@ -356,8 +363,8 @@ bool DriverClient::StageForNextBoot(const std::wstring& driverPath, const HWID_C
             return false;
         }
         if (!ChangeServiceConfigW(service.handle, SERVICE_NO_CHANGE, SERVICE_AUTO_START,
-                                  SERVICE_NO_CHANGE, imagePath.c_str(), nullptr, nullptr, nullptr,
-                                  nullptr, nullptr, nullptr)) {
+                                  SERVICE_NO_CHANGE, imagePath.c_str(), kBootGroup, nullptr,
+                                  nullptr, nullptr, nullptr, nullptr)) {
             error = L"ChangeServiceConfig failed: " + util::FormatWin32Error(GetLastError());
             return false;
         }
