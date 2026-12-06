@@ -733,7 +733,13 @@ bool EnsureProgramDataFolder()
     if (CreateDirectoryW(folder, nullptr)) {
         return true;
     }
-    return GetLastError() == ERROR_ALREADY_EXISTS && FileExists(folder);
+    /*
+     * ERROR_ALREADY_EXISTS is success. This used to also require FileExists on
+     * the folder, which tests for a file and answers false for a directory, so
+     * the firmware originals kept being written to the executable folder and
+     * sealed for the user even though ProgramData existed.
+     */
+    return GetLastError() == ERROR_ALREADY_EXISTS;
 }
 
 std::vector<uint8_t> ProtectForUser(const std::vector<uint8_t>& plain)
