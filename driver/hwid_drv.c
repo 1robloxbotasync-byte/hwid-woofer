@@ -231,6 +231,57 @@ FLT_POSTOP_CALLBACK_STATUS HwidPostQueryVolume(_Inout_ PFLT_CALLBACK_DATA Data,
     return FLT_POSTOP_FINISHED_PROCESSING;
 }
 
+/*
+ * FltGetVolumeFromName must be called after the filter is registered and the
+ * volume is mounted, neither of which holds when disks are attached, so this
+ * runs on every repair pass until every attached letter is mapped.
+ */
+static VOID HwidMapFilterVolumes(VOID)
+{
+    if (g_FltFilter == NULL) {
+        return;
+    }
+
+    for (ULONG Letter = 0; Letter < HWID_MAX_VOLUMES; Letter++) {
+        WCHAR DriveBuffer[8];
+        UNICODE_STRING VolumeName;
+        PFILE_OBJECT FileObject = NULL;
+        PDEVICE_OBJECT DeviceObject = NULL;
+        PFLT_VOLUME FltVolume = NULL;
+
+        if (!g_VolumeAttached[Letter] || g_FltVolumes[Letter] != NULL) {
+            continue;
+        }
+
+        DriveBuffer[0] = L'\\';
+        DriveBuffer[1] = L'?';
+        DriveBuffer[2] = L'?';
+        DriveBuffer[3] = L'\\';
+        DriveBuffer[4] = (WCHAR)(L'A' + Letter);
+        DriveBuffer[5] = L':';
+        DriveBuffer[6] = L'\0';
+        RtlInitUnicodeString(&VolumeName, DriveBuffer);
+
+        if (NT_SUCCESS(FltGetVolumeFromName(g_FltFilter, &VolumeName, &FltVolume))) {
+            g_FltVolumes[Letter] = FltVolume;
+            (VOID)InterlockedIncrement(&g_FltVolumesMapped);
+            continue;
+        }
+
+        /* The DOS name can be missing early in boot; the volume device object
+           behind the same name is what the filter actually sees. */
+        if (!NT_SUCCESS(IoGetDeviceObjectPointer(&VolumeName, FILE_READ_ATTRIBUTES, &FileObject,
+                                                 &DeviceObject))) {
+            continue;
+        }
+        if (NT_SUCCESS(FltGetVolumeFromDeviceObject(g_FltFilter, DeviceObject, &FltVolume))) {
+            g_FltVolumes[Letter] = FltVolume;
+            (VOID)InterlockedIncrement(&g_FltVolumesMapped);
+        }
+        ObDereferenceObject(FileObject);
+    }
+}
+
 static const FLT_OPERATION_REGISTRATION HwidFltCallbacks[] = {
     {IRP_MJ_QUERY_VOLUME_INFORMATION, 0, HwidPreQueryVolume, HwidPostQueryVolume},
     {IRP_MJ_OPERATION_END}};
@@ -1882,6 +1933,7 @@ static VOID HwidAutoWorker(_In_ PVOID Context)
         }
 
         HwidAttachAll();
+        HwidMapFilterVolumes();
         HwidApplyVolumeSerials();
 
         if (g_OriginalSmbios == NULL) {
@@ -2551,7 +2603,12 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING Regi
                 HwidLoadServedSmbios();
                 HwidCopyConfigOut(Boot);
                 if ((Boot->Flags & HWID_CFG_SMBIOS) != 0) {
-                    (VOID)HwidBuildSmbiosImage(Boot);
+                    /*
+                     * Publish the served table, not a rebuild: a rebuild has to
+                     * fit every string into its original slot and cuts memory
+                     * serials to eight characters.
+                     */
+                    g_SmbiosBuildStatus = HwidPublishSmbios(Boot);
                     (VOID)HwidWriteHardwareBios(Boot);
                 }
             }
@@ -2581,6 +2638,7 @@ NTSTATUS DriverEntry(_In_ PDRIVER_OBJECT DriverObject, _In_ PUNICODE_STRING Regi
         if (NT_SUCCESS(FltStatus)) {
             g_FltFilter = Filter;
             (VOID)FltStartFiltering(Filter);
+            HwidMapFilterVolumes();
         }
     }
 
