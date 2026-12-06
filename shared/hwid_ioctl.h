@@ -56,6 +56,14 @@
  */
 #define HWID_IOCTL_SET_SMBIOS_ORIGIN \
     CTL_CODE(HWID_DEVICE_TYPE, 0x803, METHOD_BUFFERED, FILE_READ_DATA | FILE_WRITE_DATA)
+/*
+ * The finished table. User mode builds it with whole strings; the driver
+ * cannot, because it rewrites strings in place and has to truncate anything
+ * longer than the original. Publishing the finished image keeps the table
+ * identical to what the installer produced.
+ */
+#define HWID_IOCTL_SET_SMBIOS_TABLE \
+    CTL_CODE(HWID_DEVICE_TYPE, 0x804, METHOD_BUFFERED, FILE_READ_DATA | FILE_WRITE_DATA)
 
 /*
  * DiskSerial[n] applies to physical disk n.

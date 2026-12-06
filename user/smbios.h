@@ -60,6 +60,10 @@ std::wstring OriginalsPath();
 // which is the normal state on a machine this tool has never touched.
 bool ReadOriginals(std::vector<uint8_t>& table, std::wstring& error);
 
+// The table currently served from the registry, after Apply. Handed to the
+// driver so it republishes exactly the same bytes at boot.
+bool ReadServedTable(std::vector<uint8_t>& table, std::wstring& error);
+
 /*
  * Boot reapply without a driver: a SYSTEM ONSTART scheduled task that runs
  * "hwidspoof --reapply --no-driver --no-network". Perma mode uses it so the

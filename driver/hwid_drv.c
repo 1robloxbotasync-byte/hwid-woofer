@@ -137,6 +137,9 @@ static volatile LONG g_BootRuns;
 static volatile LONG g_SmbiosReapplies;
 static volatile LONG g_BootSectorsPatched;
 static volatile LONG g_SmbiosBuildStatus;
+/* The finished table from user mode, published at every boot. */
+static PUCHAR g_ServedSmbios;
+static ULONG g_ServedSmbiosLength;
 static volatile LONG g_SmbiosOpenStatus;
 static volatile LONG g_SmbiosWriteStatus;
 
@@ -150,6 +153,7 @@ static volatile LONG g_DiskPatched;
 
 static NTSTATUS HwidSpoofBootSector(_In_ struct _HWID_FILTER *Filter, _In_ PIRP Irp);
 static VOID HwidCaptureOriginalSmbios(VOID);
+static NTSTATUS HwidPublishSmbios(_In_ const HWID_CONFIG *Config);
 static VOID HwidAttachAll(VOID);
 static VOID HwidApplyVolumeSerials(VOID);
 static NTSTATUS HwidWriteSmbiosValue(_In_reads_bytes_(Length) PVOID Data, ULONG Length);
@@ -1352,6 +1356,7 @@ static NTSTATUS HwidAttachFilter(
     UNICODE_STRING Name;
     PFILE_OBJECT FileObject = NULL;
     PDEVICE_OBJECT Target = NULL;
+    PDEVICE_OBJECT AttachTarget = NULL;
     PDEVICE_OBJECT FilterDevice = NULL;
     PDEVICE_OBJECT Lower = NULL;
     PHWID_FILTER Entry = NULL;
@@ -1376,8 +1381,36 @@ static NTSTATUS HwidAttachFilter(
         return Status;
     }
 
+    /*
+     * Volumes: a query for FileFsVolumeInformation is answered by the file
+     * system, which sits above the volume device, so a filter attached below
+     * it never sees the query (measured: 0 volume queries). Attaching above
+     * the file system's volume device puts the filter in front of those
+     * queries. If nothing is mounted on the volume yet, this pass is skipped
+     * and a later one retries.
+     */
+    AttachTarget = Target;
+    if (Kind == HwidFilterVolume) {
+        PDEVICE_OBJECT Top = IoGetAttachedDeviceReference(Target);
+        if (Top == NULL) {
+            ObDereferenceObject(FileObject);
+            IoDeleteDevice(FilterDevice);
+            return STATUS_NO_SUCH_DEVICE;
+        }
+        if (Top == Target) {
+            ObDereferenceObject(Top);
+            ObDereferenceObject(FileObject);
+            IoDeleteDevice(FilterDevice);
+            return STATUS_OBJECT_NAME_NOT_FOUND;
+        }
+        AttachTarget = Top;
+    }
+
     Entry = ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(*Entry), HWID_TAG);
     if (Entry == NULL) {
+        if (AttachTarget != Target) {
+            ObDereferenceObject(AttachTarget);
+        }
         IoDeleteDevice(FilterDevice);
         ObDereferenceObject(FileObject);
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -1391,11 +1424,16 @@ static NTSTATUS HwidAttachFilter(
     Entry->Vpb = (Kind == HwidFilterVolume) ? Target->Vpb : NULL;
     FilterDevice->DeviceExtension = Entry;
 
-    FilterDevice->Flags |= Target->Flags & (DO_BUFFERED_IO | DO_DIRECT_IO | DO_POWER_PAGABLE);
-    FilterDevice->Characteristics = Target->Characteristics;
-    FilterDevice->AlignmentRequirement = Target->AlignmentRequirement;
+    FilterDevice->Flags |=
+        AttachTarget->Flags & (DO_BUFFERED_IO | DO_DIRECT_IO | DO_POWER_PAGABLE);
+    FilterDevice->Characteristics = AttachTarget->Characteristics;
+    FilterDevice->AlignmentRequirement = AttachTarget->AlignmentRequirement;
 
-    Lower = IoAttachDeviceToDeviceStack(FilterDevice, Target);
+    Lower = IoAttachDeviceToDeviceStack(FilterDevice, AttachTarget);
+    if (AttachTarget != Target) {
+        ObDereferenceObject(AttachTarget);
+        AttachTarget = NULL;
+    }
     if (Lower == NULL) {
         FilterDevice->DeviceExtension = NULL;
         ExFreePoolWithTag(Entry, HWID_TAG);
@@ -1738,7 +1776,7 @@ static VOID HwidAutoWorker(_In_ PVOID Context)
             if (Snapshot != NULL) {
                 HwidCopyConfigOut(Snapshot);
                 if ((Snapshot->Flags & HWID_CFG_SMBIOS) != 0) {
-                    g_SmbiosBuildStatus = HwidBuildSmbiosImage(Snapshot);
+                    g_SmbiosBuildStatus = HwidPublishSmbios(Snapshot);
                     if (NT_SUCCESS(g_SmbiosBuildStatus)) {
                         (VOID)InterlockedIncrement(&g_SmbiosReapplies);
                     }
@@ -1919,6 +1957,73 @@ static NTSTATUS HwidSetSmbiosOrigin(_In_reads_bytes_(Length) const UCHAR *Table,
     return STATUS_SUCCESS;
 }
 
+static NTSTATUS HwidSetSmbiosTable(_In_reads_bytes_(Length) const UCHAR *Table, ULONG Length)
+{
+    PUCHAR Copy;
+    PUCHAR Old;
+
+    if (Table == NULL || Length < 16 || Length > HWID_SMBIOS_MAX) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    Copy = ExAllocatePool2(POOL_FLAG_NON_PAGED, Length, HWID_TAG);
+    if (Copy == NULL) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    RtlCopyMemory(Copy, Table, Length);
+
+    ExAcquireResourceExclusiveLite(&g_SmbiosLock, TRUE);
+    Old = g_ServedSmbios;
+    g_ServedSmbios = Copy;
+    g_ServedSmbiosLength = Length;
+    ExReleaseResourceLite(&g_SmbiosLock);
+
+    if (Old != NULL) {
+        ExFreePoolWithTag(Old, HWID_TAG);
+    }
+    return STATUS_SUCCESS;
+}
+
+/*
+ * Publish the firmware table: the finished image when user mode supplied one,
+ * otherwise a rebuild from the originals.
+ */
+static NTSTATUS HwidPublishSmbios(_In_ const HWID_CONFIG *Config)
+{
+    PUCHAR Served = NULL;
+    ULONG ServedLength = 0;
+
+    ExAcquireResourceSharedLite(&g_SmbiosLock, TRUE);
+    if (g_ServedSmbios != NULL && g_ServedSmbiosLength >= 16) {
+        ServedLength = g_ServedSmbiosLength;
+        Served = ExAllocatePool2(POOL_FLAG_NON_PAGED, ServedLength, HWID_TAG);
+        if (Served != NULL) {
+            RtlCopyMemory(Served, g_ServedSmbios, ServedLength);
+        }
+    }
+    ExReleaseResourceLite(&g_SmbiosLock);
+
+    if (Served != NULL) {
+        NTSTATUS Status = HwidWriteSmbiosValue(Served, ServedLength);
+        if (NT_SUCCESS(Status)) {
+            PUCHAR Old;
+            ExAcquireResourceExclusiveLite(&g_SmbiosLock, TRUE);
+            Old = g_PatchedSmbios;
+            g_PatchedSmbios = Served;
+            g_PatchedSmbiosLength = ServedLength;
+            g_SmbiosApplied = TRUE;
+            ExReleaseResourceLite(&g_SmbiosLock);
+            if (Old != NULL) {
+                ExFreePoolWithTag(Old, HWID_TAG);
+            }
+            return STATUS_SUCCESS;
+        }
+        ExFreePoolWithTag(Served, HWID_TAG);
+        return Status;
+    }
+
+    return HwidBuildSmbiosImage(Config);
+}
+
 static NTSTATUS HwidSetConfig(_In_reads_bytes_(InputLength) const HWID_CONFIG *NewConfig, ULONG InputLength)
 {
     PHWID_CONFIG Local;
@@ -1986,7 +2091,7 @@ static NTSTATUS HwidSetConfig(_In_reads_bytes_(InputLength) const HWID_CONFIG *N
         const BOOLEAN applySmbios = (Local->Flags & HWID_CFG_SMBIOS) != 0;
         HwidDropPatchedSmbios(applySmbios ? FALSE : TRUE);
         if (applySmbios) {
-            g_SmbiosBuildStatus = HwidBuildSmbiosImage(Local);
+            g_SmbiosBuildStatus = HwidPublishSmbios(Local);
             (VOID)HwidWriteHardwareBios(Local);
         }
     }
@@ -2026,6 +2131,10 @@ static NTSTATUS HwidDeviceControl(_In_ PDEVICE_OBJECT DeviceObject, _In_ PIRP Ir
 
     case HWID_IOCTL_SET_SMBIOS_ORIGIN:
         Status = HwidSetSmbiosOrigin((const UCHAR *)Buffer, InputLength);
+        break;
+
+    case HWID_IOCTL_SET_SMBIOS_TABLE:
+        Status = HwidSetSmbiosTable((const UCHAR *)Buffer, InputLength);
         break;
 
     case HWID_IOCTL_GET_STATUS:

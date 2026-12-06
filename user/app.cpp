@@ -871,6 +871,19 @@ int DoSpoof(const Options& options)
             util::Logf(util::Level::Info, L"  firmware originals sent (%zu bytes)",
                        firmwareOriginals.size());
         }
+
+        /* The finished table, so the boot republishes identical bytes: the
+           driver's own rebuild truncates strings it cannot grow in place. */
+        std::vector<uint8_t> servedTable;
+        std::wstring servedError;
+        if (!options.dryRun && smbios::ReadServedTable(servedTable, servedError)) {
+            if (!client.SetSmbiosTable(servedTable, error)) {
+                util::Logf(util::Level::Warn, L"  %ls", error.c_str());
+            } else {
+                util::Logf(util::Level::Info, L"  finished table sent (%zu bytes)",
+                           servedTable.size());
+            }
+        }
         if (options.dryRun) {
             util::Logf(util::Level::Info, L"  dry-run: would send %zu bytes, flags 0x%08lX",
                        sizeof(config), config.Flags);

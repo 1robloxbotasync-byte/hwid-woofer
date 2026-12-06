@@ -38,6 +38,9 @@ public:
        or the driver has nothing to rebuild on a boot where mssmbios published
        after it loaded. */
     bool SetSmbiosOrigin(const std::vector<uint8_t>& table, std::wstring& error);
+    /* The finished table. The driver republishes these exact bytes at boot, so
+       the firmware surface matches what the installer wrote. */
+    bool SetSmbiosTable(const std::vector<uint8_t>& table, std::wstring& error);
     bool GetStatus(HWID_STATUS& status, std::wstring& error);
     bool Clear(std::wstring& error);
 

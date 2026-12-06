@@ -555,6 +555,20 @@ std::wstring OriginalsPath()
     return util::JoinPath(util::ExeDirectory(), L"smbios_orig.bin");
 }
 
+bool ReadServedTable(std::vector<uint8_t>& table, std::wstring& error)
+{
+    DWORD type = 0;
+    bool present = false;
+    if (!ReadRawValue(kDataKey, kValueName, type, table, present, error)) {
+        return false;
+    }
+    if (!present || type != REG_BINARY || table.size() < 16) {
+        error = L"the served firmware table is not readable";
+        return false;
+    }
+    return true;
+}
+
 bool ReadOriginals(std::vector<uint8_t>& table, std::wstring& error)
 {
     Originals originals;
