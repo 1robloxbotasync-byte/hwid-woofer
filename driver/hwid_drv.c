@@ -2611,6 +2611,19 @@ static NTSTATUS HwidPatchPhysicalSmbios(VOID)
 
     /* A real table starts with a structure header, never with the terminator. */
     RtlCopyMemory(&g_PhysFirstBytes, Region, sizeof(ULONG));
+
+    /*
+     * A re-apply sends the same table again. By then the region already holds
+     * it, and the shape guard below reads the served type 1 length and rejects
+     * the very bytes it asked for, which is why a healthy machine was
+     * reporting STATUS_INVALID_PARAMETER next to a successful patch count.
+     */
+    if (RtlEqualMemory(Region, Served, ServedLength)) {
+        MmUnmapIoSpace(Region, MappedLength);
+        ExFreePoolWithTag(Served, HWID_TAG);
+        return STATUS_SUCCESS;
+    }
+
     if (Region[0] == 0x7F || Region[1] < 4) {
         MmUnmapIoSpace(Region, MappedLength);
         ExFreePoolWithTag(Served, HWID_TAG);

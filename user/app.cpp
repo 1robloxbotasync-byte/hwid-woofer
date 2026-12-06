@@ -478,6 +478,31 @@ int DoStatus(const Options& options)
     }
 
     /*
+     * The one line that answers "can I test a ban from here". A protected
+     * title needs two separate things and both are independent of whether the
+     * spoofer works: test signing off, and an image Microsoft signed. Only
+     * then does the driver load while anti-cheat is willing to run, which is
+     * the only state where the identity a game sees is the profile.
+     */
+    const bool attested = gate.signer.find(L"Microsoft") != std::wstring::npos ||
+                          gate.authority.find(L"Microsoft") != std::wstring::npos;
+    if (gate.testSigning) {
+        util::Log(util::Level::Warn,
+                  L"  game ready         no - test signing is on, kernel anti-cheat will not run");
+    } else if (!attested) {
+        util::Logf(util::Level::Warn,
+                   L"  game ready         no - image is %ls, Windows will not load it here",
+                   gate.signer.empty() ? L"unsigned" : gate.signer.c_str());
+        util::Log(util::Level::Info,
+                  L"                     attestation signing is the route: build.ps1 -Package");
+    } else if (!gate.canStart) {
+        util::Logf(util::Level::Warn, L"  game ready         no - %ls", gate.blocker.c_str());
+    } else {
+        util::Log(util::Level::Ok,
+                  L"  game ready         yes - attested image, test signing off");
+    }
+
+    /*
      * The firmware table is read and written from ring 3, so it is reported
      * here whether or not the driver is loaded. It is the one kernel-class
      * surface that works under Secure Boot with only a local signature.
