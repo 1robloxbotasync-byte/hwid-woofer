@@ -2237,6 +2237,7 @@ static NTSTATUS HwidGetStatus(_Out_ PHWID_STATUS StatusReport)
     StatusReport->SmbiosBuildStatus = g_SmbiosBuildStatus;
     StatusReport->PhysSmbiosStatus = g_PhysSmbiosStatus;
     StatusReport->PhysSmbiosPatched = (ULONG)g_PhysSmbiosPatched;
+    StatusReport->SmbiosAttached = (g_SmbiosFilter != NULL) ? 1UL : 0UL;
     StatusReport->SmbiosQueries = (ULONG)g_SmbiosQueryCount;
     StatusReport->SmbiosPatched = (ULONG)g_SmbiosPatchCount;
     StatusReport->PhysAnchorOffset = (ULONG)g_PhysAnchorOffset;
@@ -2585,15 +2586,22 @@ static NTSTATUS HwidPatchPhysicalSmbios(VOID)
     g_PhysTableAddressLow = (LONG)(ULONG)(TableAddress & 0xFFFFFFFFULL);
     g_PhysTableAddressHigh = (LONG)(ULONG)(TableAddress >> 32);
 
+    /*
+     * TableLength is the maximum size the entry point advertises, and on this
+     * board it is megabytes, not the 64K assumed by the first check - which is
+     * why a perfectly good table address was rejected as invalid.
+     */
     if (Anchor == NULL || TableAddress == 0 || TableLength < 64 ||
-        TableLength > 0x10000ULL || (TableAddress & 0xF) != 0 || ServedLength > TableLength) {
+        TableLength > 0x1000000ULL || (TableAddress & 0xF) != 0 || ServedLength > TableLength) {
         ExFreePoolWithTag(Served, HWID_TAG);
         return STATUS_INVALID_PARAMETER;
     }
     /* Anchor is a pointer; record where it sat before the mapping goes away. */
     g_PhysAnchorOffset = (LONG)(ULONG)((ULONG_PTR)Anchor & 0x3FFFF);
 
-    MappedLength = (SIZE_T)ROUND_TO_PAGES(TableLength);
+    /* Only the head of the region is needed: the served table is smaller than
+       the original, so nothing past its own length is written. */
+    MappedLength = (SIZE_T)ROUND_TO_PAGES(ServedLength + 0x100);
     Physical.QuadPart = (LONGLONG)TableAddress;
     Region = (PUCHAR)MmMapIoSpace(Physical, MappedLength, MmCached);
     if (Region == NULL) {
