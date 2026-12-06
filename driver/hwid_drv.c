@@ -28,11 +28,6 @@
  * Some SDK/WDK builds no longer ship the SMART IOCTL even though storahci
  * still implements it. The value is fixed by the ABI.
  */
-/* Not declared by ntddk.h, but exported by the object manager. */
-NTSTATUS NTAPI ObQueryNameString(_In_ PVOID Object,
-                                 _Out_writes_bytes_(Length) POBJECT_NAME_INFORMATION ObjectNameInfo,
-                                 _In_ ULONG Length, _Out_ PULONG ReturnLength);
-
 #ifndef IOCTL_SMART_RCV_DRIVE_DATA
 #define IOCTL_SMART_RCV_DRIVE_DATA \
     CTL_CODE(IOCTL_DISK_BASE, 0x001E, METHOD_BUFFERED, FILE_READ_ACCESS | FILE_WRITE_ACCESS)
@@ -700,7 +695,9 @@ static NTSTATUS HwidWriteSmbiosValue(_In_reads_bytes_(Length) PVOID Data, ULONG 
     }
 
     RtlInitUnicodeString(&ValueName, L"SMBiosData");
-    Status = ZwSetValueKey(&Key, &ValueName, 0, REG_BINARY, Data, Length);
+    /* Key, not &Key: the handle is the first parameter, and passing its address
+       makes the kernel reject it with STATUS_INVALID_HANDLE. */
+    Status = ZwSetValueKey(Key, &ValueName, 0, REG_BINARY, Data, Length);
     g_SmbiosWriteStatus = Status;
     ZwClose(Key);
     return Status;
@@ -1426,55 +1423,6 @@ static NTSTATUS HwidAttachFilter(
  * skipped; a second filter stacked on the first would patch the same buffer
  * twice and show up as two filters in the status report.
  */
-/*
- * Names of a disk device, resolved through the PhysicalDrive alias. Prefix is
- * the device name with its last component removed, which is where the
- * partition devices of that disk live.
- */
-static BOOLEAN HwidDiskDeviceNames(_In_ ULONG Disk, _Out_writes_z_(DeviceChars) PWSTR DeviceName,
-                                   _In_ SIZE_T DeviceChars,
-                                   _Out_writes_z_(PrefixChars) PWSTR Prefix,
-                                   _In_ SIZE_T PrefixChars)
-{
-    WCHAR Alias[64];
-    UNICODE_STRING Name;
-    PFILE_OBJECT FileObject = NULL;
-    PDEVICE_OBJECT Device = NULL;
-    NTSTATUS Status;
-    UCHAR Buffer[256];
-    POBJECT_NAME_INFORMATION Info = (POBJECT_NAME_INFORMATION)Buffer;
-    ULONG Returned = 0;
-    USHORT Chars;
-
-    RtlStringCchPrintfW(Alias, RTL_NUMBER_OF(Alias), L"\\??\\PhysicalDrive%lu", Disk);
-    RtlInitUnicodeString(&Name, Alias);
-    Status = IoGetDeviceObjectPointer(&Name, FILE_READ_ATTRIBUTES, &FileObject, &Device);
-    if (!NT_SUCCESS(Status)) {
-        return FALSE;
-    }
-
-    RtlZeroMemory(Buffer, sizeof(Buffer));
-    Status = ObQueryNameString(Device, Info, sizeof(Buffer), &Returned);
-    ObDereferenceObject(FileObject);
-    if (!NT_SUCCESS(Status) || Info->Name.Length == 0) {
-        return FALSE;
-    }
-
-    Chars = Info->Name.Length / sizeof(WCHAR);
-    if ((SIZE_T)Chars >= DeviceChars) {
-        return FALSE;
-    }
-    RtlStringCchCopyNW(DeviceName, DeviceChars, Info->Name.Buffer, Chars);
-    while (Chars > 0 && Info->Name.Buffer[Chars - 1] != L'\\') {
-        Chars--;
-    }
-    if (Chars > 0) {
-        Chars--;
-    }
-    RtlStringCchCopyNW(Prefix, PrefixChars, Info->Name.Buffer, Chars);
-    return TRUE;
-}
-
 static VOID HwidAttachAll(VOID)
 {
     WCHAR NameBuffer[128];
@@ -1482,21 +1430,27 @@ static VOID HwidAttachAll(VOID)
     for (ULONG Disk = 0; Disk < HWID_MAX_DISKS; Disk++) {
         if (!g_DiskAttached[Disk]) {
             WCHAR DeviceName[128];
-            WCHAR Prefix[128];
             NTSTATUS DiskStatus = STATUS_OBJECT_NAME_NOT_FOUND;
 
             /*
-             * Resolve through the PhysicalDrive alias. A USB disk is not
-             * necessarily \Device\Harddisk<N>\DR<N>: the DR number counts
-             * device instances, not disks, so the hard-coded name missed the
-             * USB drive entirely (STATUS_OBJECT_NAME_NOT_FOUND).
+             * A USB disk is not necessarily \Device\Harddisk<N>\DR<N>: the DR
+             * number counts device instances, not disks, so the hard-coded
+             * name misses the USB drive with STATUS_OBJECT_NAME_NOT_FOUND. The
+             * disk index in the name is right; only the instance suffix is
+             * unknown, so try them in order.
              */
-            if (HwidDiskDeviceNames(Disk, DeviceName, RTL_NUMBER_OF(DeviceName), Prefix,
-                                    RTL_NUMBER_OF(Prefix))) {
+            for (ULONG Instance = 0; Instance < 16; Instance++) {
+                (VOID)RtlStringCchPrintfW(DeviceName, RTL_NUMBER_OF(DeviceName),
+                                          L"\\Device\\Harddisk%lu\\DR%lu", Disk, Instance);
                 DiskStatus = HwidAttachFilter(DeviceName, HwidFilterDisk, Disk, 0, 0);
                 if (NT_SUCCESS(DiskStatus)) {
-                    (VOID)RtlStringCchCopyW(g_DiskPrefix[Disk],
-                                            RTL_NUMBER_OF(g_DiskPrefix[Disk]), Prefix);
+                    (VOID)RtlStringCchPrintfW(g_DiskPrefix[Disk],
+                                              RTL_NUMBER_OF(g_DiskPrefix[Disk]),
+                                              L"\\Device\\Harddisk%lu", Disk);
+                    break;
+                }
+                if (DiskStatus != STATUS_OBJECT_NAME_NOT_FOUND) {
+                    break;
                 }
             }
             g_DiskAttachStatus[Disk] = (ULONG)DiskStatus;

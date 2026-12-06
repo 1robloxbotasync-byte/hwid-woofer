@@ -539,7 +539,9 @@ bool RunTool(const std::wstring& commandLine, DWORD& exitCode, std::wstring& err
     CloseHandle(process.hThread);
     CloseHandle(process.hProcess);
     exitCode = code;
-    if (code != 0) {
+    /* A query for a task that is not registered exits 1 with a message on
+       stdout; that is the answer, not a failure worth logging. */
+    if (code != 0 && commandLine.find(L"/Query") == std::wstring::npos) {
         (void)ReadCapturedOutput(capture);
     }
     DeleteFileW(capture.c_str());
@@ -912,8 +914,20 @@ bool InstallTask(const std::wstring& executable, const wchar_t* name, const wcha
      * itself write the service-account principal, which is what a boot trigger
      * needs.
      */
-    const std::wstring launcher =
-        util::JoinPath(L"C:\\ProgramData", std::wstring(name) + L".cmd");
+    /*
+     * The launcher file name must not contain spaces: schtasks splits /TR on
+     * them even when the argument is quoted, which registered a task whose
+     * command was "C:\ProgramData\HWID" and arguments "Spoofer Reapply.cmd".
+     */
+    std::wstring launcherName(name);
+    for (wchar_t& ch : launcherName) {
+        if (ch == L' ') {
+            ch = L'-';
+        } else {
+            ch = static_cast<wchar_t>(towlower(ch));
+        }
+    }
+    const std::wstring launcher = util::JoinPath(L"C:\\ProgramData", launcherName + L".cmd");
     const std::wstring body = L"@echo off\r\n\"" + executable + L"\" " + arguments + L"\r\n";
     if (!WriteLauncherFile(launcher, body, error)) {
         return false;
