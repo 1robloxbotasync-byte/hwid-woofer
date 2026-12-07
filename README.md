@@ -1,4 +1,4 @@
-# HWID Spoofer (perma build)
+﻿# HWID Spoofer (perma build)
 
 Kernel-assisted hardware identity replacement for Windows 11 x64.
 
@@ -14,7 +14,7 @@ path needs no kernel image, so WMI and `Win32_BIOS` / `Win32_BaseBoard` /
 `Win32_PhysicalMemory` read the new identity even on a machine whose boot
 policy refuses the driver.
 
-Everything lives in `exe/` — that is the folder you copy to another machine.
+Everything lives in `exe/` â€” that is the folder you copy to another machine.
 The driver is copied into `System32\drivers\` on install so perma mode loads
 before anyone logs in.
 
@@ -27,13 +27,13 @@ path) or in a value that is snapshotted first and restored on `--uninstall`.
 
 | Surface | Where it is intercepted | Read by |
 |---|---|---|
-| Physical disk serial | `IOCTL_STORAGE_QUERY_PROPERTY` → `SerialNumberOffset` | `Win32_DiskDrive`, most ACs |
-| Disk serial (SMART) | `IOCTL_SMART_RCV_DRIVE_DATA` + IDENTIFY words 10–19 | SMART tooling, some ACs |
+| Physical disk serial | `IOCTL_STORAGE_QUERY_PROPERTY` â†’ `SerialNumberOffset` | `Win32_DiskDrive`, most ACs |
+| Disk serial (SMART) | `IOCTL_SMART_RCV_DRIVE_DATA` + IDENTIFY words 10â€“19 | SMART tooling, some ACs |
 | Disk serial (ATA) | `IOCTL_ATA_PASS_THROUGH` + IDENTIFY at `DataBufferOffset + 20` | low-level scanners |
-| Volume serial | minifilter on `IRP_MJ_QUERY_VOLUME_INFORMATION` / `FileFsVolumeInformation`, altitude 370130, patched on completion (queued through `FltDoCompletionProcessingWhenSafe` when the volume completes above passive — USB does) | `GetVolumeInformation`, any serial hash |
+| Volume serial | minifilter on `IRP_MJ_QUERY_VOLUME_INFORMATION` / `FileFsVolumeInformation`, altitude 370130, patched on completion (queued through `FltDoCompletionProcessingWhenSafe` when the volume completes above passive â€” USB does) | `GetVolumeInformation`, any serial hash |
 | SMBIOS UUID + board/chassis/memory serials + BIOS strings | `mssmbios\Data\SMBiosData` rewritten in place by the driver, or from user mode when the driver cannot load; original restored on clear/unload/`--restore` | `Win32_BaseBoard`, `Win32_BIOS`, `Win32_PhysicalMemory`, `MSSmBios` |
 | `HARDWARE\DESCRIPTION\System\BIOS` | driver rewrites it on every apply and again at boot | registry readers |
-| Monitor EDID serial | bytes 0x0C–0x0F of every cached EDID blob, checksums resealed | display hashes |
+| Monitor EDID serial | bytes 0x0Câ€“0x0F of every cached EDID blob, checksums resealed | display hashes |
 | MachineGuid, ProductId, InstallDate, HwProfileGuid, SQMClient MachineId | registry | Windows / AC fingerprints |
 | Windows Update `SusClientId` | registry | update-client correlation, some ACs |
 | `ComputerHardwareId` + `SystemInformation` mirror | registry | WMI / hardware fingerprint hashes |
@@ -47,7 +47,7 @@ path) or in a value that is snapshotted first and restored on `--uninstall`.
 WMI SMBIOS class reads that value. The rewrite therefore does not need ring 0:
 
 - the table is parsed into structures (types 0, 1, 2, 3, 17, 127), bounds
-  checked, and refused if it does not walk cleanly — a table that fails the walk
+  checked, and refused if it does not walk cleanly â€” a table that fails the walk
   is never patched;
 - BIOS vendor/version/date, system manufacturer/product/version/serial/SKU/
   family, the system UUID, board manufacturer/product/version/serial, chassis
@@ -68,10 +68,10 @@ Live values are read back through the same APIs an anti-cheat uses, and any
 value that does not match the stored profile is the machine's real one. Those
 values never leave the process in clear text:
 
-- `--verify`, the GUI log and `hwidspoof.log` print the shape (`****-****-…`),
+- `--verify`, the GUI log and `hwidspoof.log` print the shape (`****-****-â€¦`),
   never the bytes. Only values equal to the spoofed profile print in full.
 - Reverse spoof (`--restore`) writes the originals back and logs them the same
-  way: `restored MachineGuid -> ****…  [real, masked]`.
+  way: `restored MachineGuid -> ****â€¦  [real, masked]`.
 - `--reveal` on the CLI, or the `reveal reals` tick in the GUI, prints those
   values in clear instead of masking them. It is off on every start, it only
   affects the lines printed after it is enabled, and the log says so when it is
@@ -137,7 +137,7 @@ SECURE BOOT`, `KERNEL: TEST MODE`, `KERNEL: MICROSOFT SIGNED` or `KERNEL:
 ACTIVE`. The engine:
 
 1. reads Secure Boot, test signing, HVCI and the image's signing chain;
-2. still attempts the load — the kernel's answer is authoritative;
+2. still attempts the load â€” the kernel's answer is authoritative;
 3. on refusal touches no boot configuration, deletes the service and the
    copied image, and continues with the user-mode surfaces;
 4. names the result in the status strip: `kernel surfaces (secure boot)`.
@@ -270,7 +270,7 @@ signing does not touch.
 ## Build
 
 - Visual Studio 2022, **Desktop development with C++**
-- **Windows Driver Kit** for the `.sys` (VS installer → Individual components)
+- **Windows Driver Kit** for the `.sys` (VS installer â†’ Individual components)
 - Windows SDK 10.0.26100+
 - Admin rights for install, signing and any apply
 
@@ -295,7 +295,7 @@ Signing happens in dependency order: each payload is signed as it is built, and
 the installer is signed last, so the copies inside the setup image are already
 signed when they land on disk. A release certificate also gets an RFC 3161
 timestamp (`-TimestampUrl`, default DigiCert) so the signature outlives the
-certificate. The self-signed test certificate skips the timestamp — no public
+certificate. The self-signed test certificate skips the timestamp â€” no public
 chain, nothing to countersign.
 
 The WDK bundle does not always register its Visual Studio toolset for Build
@@ -309,13 +309,13 @@ Both exes are `/std:c++20 /W4 /permissive-` and statically linked (`/MT`).
 
 Windows will not load an unsigned kernel driver.
 
-1. **Test signing** — `.\build.ps1 -Install`, reboot. Creates a self-signed
+1. **Test signing** â€” `.\build.ps1 -Install`, reboot. Creates a self-signed
    cert, signs, trusts it in `LocalMachine\Root`, runs
    `bcdedit /set testsigning on`. This only works with Secure Boot off, and the
    script checks: when Secure Boot is on it signs the driver and stops there,
    because `testsigning` cannot be enabled under firmware policy and forcing
    boot settings is not something this tool does.
-2. **Real certificate** — sign `exe/storhlp.sys` with an EV/attestation
+2. **Real certificate** â€” sign `exe/storhlp.sys` with an EV/attestation
    certificate and submit through the Hardware Dev Center. This is the only
    build that loads with Secure Boot on.
 
@@ -345,7 +345,7 @@ Installing never applies an identity. It puts the tool on the machine; the
 spoof is still a separate click or a separate `--install`.
 
 Shortcuts go through `IShellLink`. The install job runs on a worker thread, so
-`CreateShortcut` opens its own COM apartment instead of borrowing the window's —
+`CreateShortcut` opens its own COM apartment instead of borrowing the window's â€”
 apartments do not cross threads, and the previous build failed every shortcut
 with `CO_E_NOTINITIALIZED` while reporting a successful install. If OLE refuses
 in-process anyway, the same binary re-runs itself with `/mklink=` and retries in
@@ -388,12 +388,12 @@ Add/Remove Programs runs `<install dir>\setup.exe /uninstall`. Windows will not
 delete a running image, so when setup starts from inside the install directory
 it renames itself to `%TEMP%\hwidspoof-uninstall-<pid>.exe` and relaunches
 there. A rename is allowed while the image runs, and it leaves the install
-directory with nothing locked — the directory is removed completely, not
+directory with nothing locked â€” the directory is removed completely, not
 deferred to the next reboot. The temp copy then:
 
-1. runs `hwidspoof-cli.exe --restore --no-driver --no-network` — puts every
+1. runs `hwidspoof-cli.exe --restore --no-driver --no-network` â€” puts every
    backed-up value back and deletes `smbios_orig.bin`;
-2. runs `hwidspoof-cli.exe --uninstall --no-driver --no-network` — removes the
+2. runs `hwidspoof-cli.exe --uninstall --no-driver --no-network` â€” removes the
    service key, the boot task, the stored driver config and the copied image;
 3. deletes the shortcuts, the uninstall entry, and the install directory.
 
@@ -413,8 +413,8 @@ and the log says so.
 .\exe\hwidspoof.exe --temp --seed 0x51a9c3d0
 ```
 
-Temp applies a fresh identity exactly like a normal run — driver on demand,
-registry, hostname, MACs, EDID, SMBIOS table — and registers one extra task:
+Temp applies a fresh identity exactly like a normal run â€” driver on demand,
+registry, hostname, MACs, EDID, SMBIOS table â€” and registers one extra task:
 `HWID Spoofer Temp Restore`, SYSTEM, ONSTART, which runs
 `--restore --temp-restore --no-restart` after the next boot and then deletes
 itself. One boot cycle, no residue, no auto-start service and no stored
@@ -459,7 +459,7 @@ What `--install` sets up:
 At every boot the driver loads before logon, reads the stored config, rebuilds
 the SMBIOS image (mssmbios regenerates the registry value from firmware during
 boot), rewrites `HARDWARE\DESCRIPTION\System\BIOS` and attaches the storage
-filters. Disk, volume and SMBIOS reads are then spoofed from the first IOCTL —
+filters. Disk, volume and SMBIOS reads are then spoofed from the first IOCTL â€”
 no user action, no CLI run.
 
 The scheduled task is the same idea one tier down. When the boot policy refuses
@@ -496,7 +496,7 @@ Double-click `hwidspoof.exe`. It asks for admin up front, then gives you:
 |---|---|
 | Reapply | push the stored profile again |
 
-`--status` also reports the filter's own counters — `volume queries N seen, N
+`--status` also reports the filter's own counters â€” `volume queries N seen, N
 patched, N deferred, N skipped`, a `volume skip` line splitting the misses into
 `status`, `small buffer` and `irql`, and the same seen/patched pair for disk
 queries. A seen count of zero on a machine that calls `GetVolumeInformation`
@@ -507,7 +507,7 @@ probes that never had a buffer to fill. It is the first line to read when a
 serial still comes back real.
 
 Volume serials reach user mode through a minifilter because user I/O is sent to
-`FileObject->DeviceObject` — the file system's own volume device — so nothing
+`FileObject->DeviceObject` â€” the file system's own volume device â€” so nothing
 attached above or below it ever sees the query. Three volume filters attached
 and 13,572 queries passed with zero seen. The altitude lives in
 `Services\StorHlp\Instances`; `--install` writes that block before the driver
@@ -518,7 +518,7 @@ tried, then a short stop, and if the loaded image still will not release the
 file the new binary is written beside it and scheduled through
 `PendingFileRenameOperations`: the next boot starts on the new driver before
 anything loads it. A filter driver with live attached devices is not forced to
-unload mid-session — that wedged the service in `STOP_PENDING`, which is worse
+unload mid-session â€” that wedged the service in `STOP_PENDING`, which is worse
 than a reboot.
 
 Applying a mode cancels the task that belongs to the other one: a perma apply
@@ -531,8 +531,8 @@ win.
 | Restart PC | reboot now; registry, hostname and volume changes settle on boot |
 | Uninstall | restore, delete stored config, remove service + image |
 
-The header carries the live kernel state as a badge — `KERNEL: ACTIVE`,
-`KERNEL: SECURE BOOT`, `KERNEL: TEST MODE OFF`, `KERNEL: NO DRIVER` — so the
+The header carries the live kernel state as a badge â€” `KERNEL: ACTIVE`,
+`KERNEL: SECURE BOOT`, `KERNEL: TEST MODE OFF`, `KERNEL: NO DRIVER` â€” so the
 answer to "can this machine take kernel surfaces" is visible before any click.
 
 Checkboxes: `skip driver`, `skip registry`, `skip network`, `dry run`. The seed
@@ -635,7 +635,7 @@ build.ps1               builds both halves, the setup, signing helpers
 ### Driver internals
 
 - Device `\Device\StorHlp`, symlink `\DosDevices\StorHlp`, service `StorHlp`.
-  Names are deliberately boring — they appear in the service list and in
+  Names are deliberately boring â€” they appear in the service list and in
   loaded-module enumeration.
 - Filters attach to `\Device\HarddiskN\DR0`, `\Device\HarddiskN\Partition1..8`
   and `\??\X:` for every letter, and detach in `DriverUnload`.
@@ -658,7 +658,7 @@ build.ps1               builds both halves, the setup, signing helpers
   signal: enumeration of loaded drivers, `.sys` on disk, or a signature check
   will show it. Renaming things does not make it invisible.
 - Some checks hash several sources and compare them. Keep the CLI order
-  (network → registry/EDID → driver config) so nothing is stale.
+  (network â†’ registry/EDID â†’ driver config) so nothing is stale.
 - Reboot once after the first install. Host name, volume serial caches and
   every boot-time consumer only settle then.
 - Re-spoofing without a reboot leaves stale caches in services that already
@@ -771,7 +771,7 @@ shipping a build to someone else.
 
 | Measure | Where | What it fixes |
 |---|---|---|
-| `VERSIONINFO` on every image, driver included | `shared/version.h` → each `.rc` | files with no company, no description and a generic name are a heuristic hit on their own |
+| `VERSIONINFO` on every image, driver included | `shared/version.h` â†’ each `.rc` | files with no company, no description and a generic name are a heuristic hit on their own |
 | Embedded manifests | `user/app.manifest`, `packaging/setup.manifest` | a signed-looking setup with no `requestedExecutionLevel` looks like a packed dropper |
 | `/guard:cf`, `/CETCOMPAT`, `/Brepro` | `build.ps1` | CFG + CET are what a modern MSVC build has; `-Brepro` stops the binary hash changing on every rebuild for identical source, which matters when you submit a file to a vendor and then rebuild |
 | Authenticode with RFC 3161 timestamp | `build.ps1 -Certificate` | the only build-side change that actually moves a reputation verdict |
@@ -804,7 +804,7 @@ shipping a build to someone else.
    File it as a false positive, name the file, and say what it is: a local
    hardware identity tool, user-owned values, no self-propagation, no remote
    target. Turnaround is usually a day or two, and the verdict applies to that
-   hash — a rebuild needs a resubmission.
+   hash â€” a rebuild needs a resubmission.
 3. **Let SmartScreen reputation accumulate.** A new certificate has no
    reputation, so the first downloads warn regardless of the signature. That
    fades with download volume; there is no way to buy it.
@@ -829,34 +829,6 @@ scans the release folder with Defender, and writes `SHA256SUMS.txt` next to the
 artifacts. `-Submit` adds the portal step.
 
 If a third-party engine flags it and Microsoft does not, submit that hash to the
-engine directly — every vendor has a false-positive form and they act on
+engine directly â€” every vendor has a false-positive form and they act on
 specific hashes, not on arguments.
 
-
----
-
-# ROB RUN external (`robrun/`)
-
-Separate tool, same box. External overlay for **ROB RUN** (Steam 4262460,
-Unity 6 IL2CPP, EAC/EOS): ESP, aim assist, triggerbot, radar, kernel-backed
-reads, an injected IL2CPP class probe, and a self-updating launcher.
-
-| Piece | What it does |
-|---|---|
-| `robrun/src/overlay.cpp` | DX11 layered window, ImGui menu, ESP + radar draw |
-| `robrun/src/engine.cpp` | pointer-chain resolver, entity walk, world-to-screen |
-| `robrun/src/driver.cpp` | kernel read/write/alloc/thread backend over IOCTLs |
-| `robrun/driver/robrun_driver.c` | WDM driver, `ZwMapViewOfSection`, METHOD_BUFFERED |
-| `robrun/internal/probe.cpp` | injected DLL, resolves IL2CPP classes by name, writes `probe_out.txt` |
-| `robrun/src/updater.cpp` | manifest check, SHA-256 verify, self-replace, relaunch |
-| `robrun/tools/publish.ps1` | stamp version, build, hash, emit `manifest.json` |
-
-Build:
-
-    cd robrun
-    cmake -B build_cpp -A x64
-    cmake --build build_cpp --config Release
-
-The offsets in `robrun/config.ini` are per game build and are filled from
-`probe_out.txt` after injecting the probe; the shell, driver, injector and
-updater are complete and compile clean.
