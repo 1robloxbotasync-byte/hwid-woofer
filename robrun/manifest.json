@@ -1,0 +1,16 @@
+{
+    "version":  "1.1.0",
+    "notes":  "auto detect + auto inject, driver install button, keybind capture, target modes, colors, profiles, event log",
+    "files":  [
+                  {
+                      "name":  "robruncheat.exe",
+                      "url":  "https://github.com/1robloxbotasync-byte/hwid-woofer/releases/download/v1.1.0/robruncheat.exe",
+                      "sha256":  "8afa272410a514e6f28afad8cabba56d6902c19af3c10235c7cc04fe7cbe698b"
+                  },
+                  {
+                      "name":  "probe.dll",
+                      "url":  "https://github.com/1robloxbotasync-byte/hwid-woofer/releases/download/v1.1.0/probe.dll",
+                      "sha256":  "7971321d2022b44359399395a9c52c8695e5ecc2cb80562d8b95be7a7edbd2c8"
+                  }
+              ]
+}

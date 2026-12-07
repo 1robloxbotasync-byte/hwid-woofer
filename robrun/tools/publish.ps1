@@ -4,7 +4,8 @@ param(
     [Parameter(Mandatory = $true)][string]$Version,
     [string]$BaseUrl = "https://github.com/1robloxbotasync-byte/hwid-woofer/releases/download/",
     [string]$Tag = "",
-    [string]$Notes = ""
+    [string]$Notes = "",
+    [string]$ManifestOut = ""
 )
 
 if (-not $Tag) { $Tag = 'v' + $Version }
@@ -41,7 +42,9 @@ $manifest = [pscustomobject]@{
     notes   = $Notes
     files   = $files
 }
-$manifest | ConvertTo-Json -Depth 4 | Set-Content -Path (Join-Path $stage 'manifest.json') -Encoding ASCII
+$json = $manifest | ConvertTo-Json -Depth 4
+$json | Set-Content -Path (Join-Path $stage 'manifest.json') -Encoding ASCII
+if ($ManifestOut -ne "") { $json | Set-Content -Path $ManifestOut -Encoding ASCII; Write-Output ('manifest copy: ' + $ManifestOut) }
 
 Write-Output ('staged: ' + $stage)
 Get-ChildItem $stage | Select-Object Name, Length | Format-Table -AutoSize
