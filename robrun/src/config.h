@@ -62,6 +62,17 @@ struct Config {
     std::string update_url;      // manifest.json, https only
     bool        update_auto = true;
 
+    bool        auto_attach = true;    // keep trying to find the game
+    bool        auto_inject = true;    // inject probe.dll once on attach
+    bool        auto_launch = false;   // start the game through Steam
+    std::string probe_path  = "probe.dll";
+
+    float esp_thickness = 1.5f;
+    int   target_mode   = 0;           // 0 crosshair, 1 nearest, 2 lowest hp
+    float col_enemy[4]  = {1.0f, 0.27f, 0.27f, 1.0f};
+    float col_team[4]   = {0.35f, 0.78f, 1.0f, 1.0f};
+    std::string profile = "default";
+
     bool load(const std::string& path);
     void save(const std::string& path) const;
 };

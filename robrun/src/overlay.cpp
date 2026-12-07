@@ -6,6 +6,7 @@
 #include <imgui_impl_win32.h>
 
 #include <atomic>
+#include <deque>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -54,6 +55,18 @@ char g_chain_buf[192] = {};
 char g_dump[6144] = {};
 int  g_fps = 0;
 
+std::deque<std::string> g_log;
+std::mutex              g_log_mutex;
+int                     g_bind_target = 0;
+bool                    g_injected = false;
+bool                    g_launch_tried = false;
+
+void log_line(const std::string& s) {
+    std::lock_guard<std::mutex> lock(g_log_mutex);
+    g_log.push_back(s);
+    if (g_log.size() > 300) g_log.pop_front();
+}
+
 std::mutex        g_up_mutex;
 updater::Info     g_up_info;
 std::string       g_up_status = "not checked";
@@ -90,6 +103,28 @@ void check_for_update() {
 
 LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
     if (ImGui_ImplWin32_WndProcHandler(h, msg, w, l)) return TRUE;
+
+    const bool key_down = (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN);
+    const bool mouse_down = (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN ||
+                             msg == WM_XBUTTONDOWN);
+    if (g_bind_target != 0 && (key_down || mouse_down)) {
+        int vk = 0;
+        if (key_down) vk = static_cast<int>(w);
+        else if (msg == WM_LBUTTONDOWN) vk = VK_LBUTTON;
+        else if (msg == WM_RBUTTONDOWN) vk = VK_RBUTTON;
+        else if (msg == WM_MBUTTONDOWN) vk = VK_MBUTTON;
+        else vk = (GET_XBUTTON_WPARAM(w) == XBUTTON1) ? VK_XBUTTON1 : VK_XBUTTON2;
+
+        if (vk != VK_ESCAPE) {
+            if (g_bind_target == 1) g_cfg->aim_key = vk;
+            else if (g_bind_target == 2) g_cfg->trigger_key = vk;
+            else if (g_bind_target == 3) g_cfg->panic_key = vk;
+            log_line("key bound: vk " + std::to_string(vk));
+        }
+        g_bind_target = 0;
+        return 0;
+    }
+
     if (msg == WM_DESTROY) { PostQuitMessage(0); return 0; }
     return DefWindowProcW(h, msg, w, l);
 }
@@ -159,8 +194,44 @@ bool create_device() {
     return SUCCEEDED(hr);
 }
 
+// Registers and starts the kernel driver. Needs elevation, so it re-launches
+// itself through the runas verb rather than failing silently.
+void install_driver() {
+    wchar_t self[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, self, MAX_PATH);
+    std::wstring dir(self);
+    const size_t slash = dir.find_last_of(L"\\");
+    if (slash != std::wstring::npos) dir = dir.substr(0, slash + 1);
+
+    const std::wstring sys = dir + L"driver\\robrun_driver.sys";
+    std::wstring args = L"/c sc create RobRunDriver type= kernel binPath= \"" + sys +
+                        L"\" && sc start RobRunDriver && pause";
+    ShellExecuteW(nullptr, L"runas", L"cmd.exe", args.c_str(), nullptr, SW_SHOWNORMAL);
+    log_line("driver install requested");
+}
+
+void try_inject() {
+    if (g_injected || !g_cfg->auto_inject || !g_proc.alive() || !g_driver_ok) return;
+
+    wchar_t self[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, self, MAX_PATH);
+    std::wstring dir(self);
+    const size_t slash = dir.find_last_of(L"\\");
+    if (slash != std::wstring::npos) dir = dir.substr(0, slash + 1);
+
+    const std::wstring probe(g_cfg->probe_path.begin(), g_cfg->probe_path.end());
+    if (inject::remote_load_library(g_proc, g_driver, dir + probe)) {
+        g_injected = true;
+        log_line("probe injected: " + g_cfg->probe_path);
+    } else {
+        log_line("probe inject failed");
+    }
+}
+
 void tick_attach() {
-    if (g_proc.alive()) return;
+    if (g_proc.alive()) { try_inject(); return; }
+    if (!g_cfg->auto_attach) return;
+
     const ULONGLONG now = GetTickCount64();
     if (now - g_last_attach < 2000) return;
     g_last_attach = now;
@@ -168,8 +239,16 @@ void tick_attach() {
     const std::wstring exe(g_cfg->process_name.begin(), g_cfg->process_name.end());
     if (!g_proc.attach(exe.c_str())) {
         g_engine.init(nullptr, 0);
+        g_injected = false;
+        if (g_cfg->auto_launch && !g_launch_tried) {
+            g_launch_tried = true;
+            ShellExecuteW(nullptr, L"open", L"steam://rungameid/4262460", nullptr, nullptr, SW_SHOWNORMAL);
+            log_line("launching game through steam");
+        }
         return;
     }
+    log_line("attached pid " + std::to_string(g_proc.pid()));
+    g_injected = false;
     if (g_driver.ok()) {
         g_driver_ok = g_driver.map(g_proc.pid());
         g_proc.set_driver(g_driver_ok ? &g_driver : nullptr);
@@ -177,6 +256,11 @@ void tick_attach() {
     const std::wstring mod(g_cfg->module_name.begin(), g_cfg->module_name.end());
     const mem::ModuleInfo mi = g_proc.module(mod.c_str());
     g_engine.init(g_cfg, mi.base);
+}
+
+ImU32 to_col(const float* c, int a = 235) {
+    return IM_COL32(static_cast<int>(c[0] * 255.f), static_cast<int>(c[1] * 255.f),
+                    static_cast<int>(c[2] * 255.f), a);
 }
 
 void draw_esp() {
@@ -214,9 +298,9 @@ void draw_esp() {
     }
 
     for (const EspEntry& e : g_esp) {
-        const ImU32 col = e.enemy ? IM_COL32(255, 70, 70, 235) : IM_COL32(90, 200, 255, 235);
+        const ImU32 col = e.enemy ? to_col(g_cfg->col_enemy) : to_col(g_cfg->col_team);
         if (g_cfg->esp_box) {
-            dl->AddRect(ImVec2(e.x0, e.y0), ImVec2(e.x1, e.y1), col, 0.f, 0, 1.5f);
+            dl->AddRect(ImVec2(e.x0, e.y0), ImVec2(e.x1, e.y1), col, 0.f, 0, g_cfg->esp_thickness);
             dl->AddRect(ImVec2(e.x0 - 1, e.y0 - 1), ImVec2(e.x1 + 1, e.y1 + 1),
                         IM_COL32(0, 0, 0, 160), 0.f, 0, 1.0f);
         }
@@ -344,6 +428,9 @@ void draw_menu() {
             ImGui::SameLine();
             ImGui::Checkbox("skip dormant", &g_cfg->esp_dormant_check);
             ImGui::SliderFloat("max distance (m)", &g_cfg->esp_max_dist, 10.f, 1000.f, "%.0f");
+            ImGui::SliderFloat("thickness", &g_cfg->esp_thickness, 1.f, 4.f, "%.1f");
+            ImGui::ColorEdit4("enemy", g_cfg->col_enemy);
+            ImGui::ColorEdit4("team", g_cfg->col_team);
             ImGui::Separator();
             ImGui::Checkbox("crosshair", &g_cfg->crosshair);
             ImGui::SameLine();
@@ -360,7 +447,11 @@ void draw_menu() {
             ImGui::SliderFloat("fov (px)", &g_cfg->aim_fov_px, 10.f, 600.f, "%.0f");
             ImGui::SliderFloat("smooth", &g_cfg->aim_smooth, 1.f, 30.f, "%.1f");
             ImGui::SliderFloat("max distance (m)", &g_cfg->aim_max_dist, 10.f, 600.f, "%.0f");
+            const char* modes[] = { "closest to crosshair", "closest to me", "lowest health" };
+            ImGui::Combo("target", &g_cfg->target_mode, modes, 3);
             ImGui::TextDisabled("key: VK 0x%X", g_cfg->aim_key);
+            ImGui::SameLine();
+            if (ImGui::Button("bind##aim")) g_bind_target = 1;
             ImGui::EndTabItem();
         }
         if (ImGui::BeginTabItem("Trigger")) {
@@ -370,6 +461,11 @@ void draw_menu() {
             ImGui::SliderFloat("radius (px)", &g_cfg->trigger_radius_px, 1.f, 30.f, "%.0f");
             ImGui::SliderInt("delay (ms)", &g_cfg->trigger_delay_ms, 0, 300);
             ImGui::TextDisabled("key: VK 0x%X", g_cfg->trigger_key);
+            ImGui::SameLine();
+            if (ImGui::Button("bind##trig")) g_bind_target = 2;
+            ImGui::TextDisabled("panic key: VK 0x%X", g_cfg->panic_key);
+            ImGui::SameLine();
+            if (ImGui::Button("bind##panic")) g_bind_target = 3;
             ImGui::EndTabItem();
         }
         if (ImGui::BeginTabItem("Config")) {
@@ -387,22 +483,46 @@ void draw_menu() {
             ImGui::SameLine();
             if (ImGui::Button("reload")) g_cfg->load("config.ini");
             ImGui::Separator();
-            if (ImGui::Button("inject probe.dll")) {
-                if (g_proc.alive() && g_driver_ok) {
-                    wchar_t self[MAX_PATH]{};
-                    GetModuleFileNameW(nullptr, self, MAX_PATH);
-                    std::wstring dir(self);
-                    const size_t slash = dir.find_last_of(L"\\");
-                    if (slash != std::wstring::npos) dir = dir.substr(0, slash + 1);
-                    inject::remote_load_library(g_proc, g_driver, dir + L"probe.dll");
-                }
+            if (ImGui::Button("inject probe")) { g_injected = false; try_inject(); }
+            ImGui::SameLine();
+            ImGui::TextDisabled(g_injected ? "injected" : "not injected");
+            ImGui::SameLine();
+            if (ImGui::Button("install driver")) install_driver();
+            ImGui::SameLine();
+            ImGui::TextDisabled(g_driver_ok ? "driver ok" : "no driver");
+
+            ImGui::Separator();
+            ImGui::Checkbox("auto attach", &g_cfg->auto_attach);
+            ImGui::SameLine();
+            ImGui::Checkbox("auto inject", &g_cfg->auto_inject);
+            ImGui::SameLine();
+            ImGui::Checkbox("auto launch", &g_cfg->auto_launch);
+
+            ImGui::Separator();
+            ImGui::TextDisabled("profile");
+            char prof[64]{};
+            strncpy_s(prof, sizeof(prof), g_cfg->profile.c_str(), _TRUNCATE);
+            if (ImGui::InputText("##profile", prof, sizeof(prof))) g_cfg->profile = prof;
+            if (ImGui::Button("save profile")) {
+                g_cfg->save("config_" + g_cfg->profile + ".ini");
+                log_line("profile saved: " + g_cfg->profile);
             }
             ImGui::SameLine();
-            ImGui::TextDisabled("writes probe_out.txt");
+            if (ImGui::Button("load profile")) {
+                if (g_cfg->load("config_" + g_cfg->profile + ".ini")) log_line("profile loaded: " + g_cfg->profile);
+            }
             ImGui::Separator();
             ImGui::TextDisabled("offsets: %s / %s",
                                 g_cfg->entity_list_rva ? "set" : "empty",
                                 g_cfg->off_pos ? "set" : "empty");
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("Log")) {
+            std::lock_guard<std::mutex> lock(g_log_mutex);
+            ImGui::BeginChild("log", ImVec2(0, 0), true);
+            for (const std::string& line : g_log) ImGui::TextUnformatted(line.c_str());
+            if (!g_log.empty()) ImGui::SetScrollHereY(1.0f);
+            ImGui::EndChild();
             ImGui::EndTabItem();
         }
         if (ImGui::BeginTabItem("Updates")) {

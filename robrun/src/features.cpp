@@ -82,13 +82,14 @@ void Features::aimbot(const Engine& eng, const Config& cfg, int sw, int sh) {
     const float fov2 = cfg.aim_fov_px * cfg.aim_fov_px;
 
     const Vec3 lp = eng.local_pos();
-    float best = fov2;
+    float best = 1e9f;
     float tx = 0.f, ty = 0.f;
     bool found = false;
 
     for (const Player& p : eng.players()) {
         if (!usable(p, cfg, eng, cfg.aim_team_check)) continue;
-        if (dist3(lp, p.pos) * cfg.units_to_m > cfg.aim_max_dist) continue;
+        const float world_d = dist3(lp, p.pos) * cfg.units_to_m;
+        if (world_d > cfg.aim_max_dist) continue;
 
         Vec3 aim = p.pos;
         if (cfg.aim_head) aim.z += cfg.box_height * 0.9f;
@@ -98,8 +99,14 @@ void Features::aimbot(const Engine& eng, const Config& cfg, int sw, int sh) {
 
         const float dx = sx - cx, dy = sy - cy;
         const float d2 = dx * dx + dy * dy;
-        if (d2 > best) continue;
-        best = d2;
+        if (d2 > fov2) continue;
+
+        float score = d2;
+        if (cfg.target_mode == 1) score = world_d;
+        else if (cfg.target_mode == 2) score = p.health * 10.f + d2 * 0.0001f;
+
+        if (score >= best) continue;
+        best = score;
         tx = dx;
         ty = dy;
         found = true;

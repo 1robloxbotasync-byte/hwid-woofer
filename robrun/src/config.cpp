@@ -155,6 +155,25 @@ bool Config::load(const std::string& path) {
     update_url  = str("update_url", update_url);
     update_auto = b("update_auto", update_auto);
 
+    auto_attach = b("auto_attach", auto_attach);
+    auto_inject = b("auto_inject", auto_inject);
+    auto_launch = b("auto_launch", auto_launch);
+    probe_path  = str("probe_path", probe_path);
+    esp_thickness = f("esp_thickness", esp_thickness);
+    target_mode   = i("target_mode", target_mode);
+    profile       = str("profile", profile);
+
+    auto vec4 = [&](const char* k, float* out) {
+        const std::string& v = get(m, k);
+        if (v.empty()) return;
+        std::stringstream ss(v);
+        std::string part;
+        int idx = 0;
+        while (std::getline(ss, part, ',') && idx < 4) out[idx++] = static_cast<float>(std::atof(trim(part).c_str()));
+    };
+    vec4("col_enemy", col_enemy);
+    vec4("col_team", col_team);
+
     return true;
 }
 
@@ -210,7 +229,17 @@ void Config::save(const std::string& path) const {
     std::fprintf(f, "trigger_delay_ms = %d\n", trigger_delay_ms);
     std::fprintf(f, "trigger_team_check = %d\n\n", trigger_team_check ? 1 : 0);
     std::fprintf(f, "update_url = %s\n", update_url.c_str());
-    std::fprintf(f, "update_auto = %d\n", update_auto ? 1 : 0);
+    std::fprintf(f, "update_auto = %d\n\n", update_auto ? 1 : 0);
+
+    std::fprintf(f, "auto_attach = %d\n", auto_attach ? 1 : 0);
+    std::fprintf(f, "auto_inject = %d\n", auto_inject ? 1 : 0);
+    std::fprintf(f, "auto_launch = %d\n", auto_launch ? 1 : 0);
+    std::fprintf(f, "probe_path = %s\n", probe_path.c_str());
+    std::fprintf(f, "esp_thickness = %.2f\n", esp_thickness);
+    std::fprintf(f, "target_mode = %d\n", target_mode);
+    std::fprintf(f, "col_enemy = %.3f, %.3f, %.3f, %.3f\n", col_enemy[0], col_enemy[1], col_enemy[2], col_enemy[3]);
+    std::fprintf(f, "col_team = %.3f, %.3f, %.3f, %.3f\n", col_team[0], col_team[1], col_team[2], col_team[3]);
+    std::fprintf(f, "profile = %s\n", profile.c_str());
 
     std::fclose(f);
 }
