@@ -230,18 +230,12 @@ bool ParseArgs(int argc, wchar_t** argv, Options& options, std::wstring& error)
         options.perma = true;
     }
     ApplyDefaults(options);
+    ApplyModeDefaults(options);
     return true;
 }
 
-void ApplyDefaults(Options& options)
+void ApplyModeDefaults(Options& options)
 {
-    /*
-     * Game-safe is the one mode a kernel anti-cheat can survive: the identity
-     * is written through user-mode surfaces that persist on their own, and
-     * nothing of ours is resident in the kernel for Hyperion, EAC or BattlEye
-     * to enumerate. The disk, volume and SMBIOS spoofs are filter-backed and
-     * therefore mutually exclusive with that.
-     */
     /*
      * Every applying mode is user-mode first. A kernel anti-cheat refuses the
      * machine because of a resident filter, not because the identity changed,
@@ -262,6 +256,10 @@ void ApplyDefaults(Options& options)
         options.noDriver = true;
         options.byovd = false;
     }
+}
+
+void ApplyDefaults(Options& options)
+{
     if (options.profilePath.empty()) {
         options.profilePath = util::JoinPath(util::ExeDirectory(), L"profile.ini");
     }

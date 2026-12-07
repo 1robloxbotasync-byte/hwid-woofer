@@ -64,6 +64,11 @@ struct Options {
 // Fills the paths that depend on where the exe lives. Safe to call twice.
 void ApplyDefaults(Options& options);
 
+// Rewrites an options set for the applying modes: user-mode identity unless
+// --kernel was asked for. Must run after the mode and flags are known, so the
+// CLI calls it from ParseArgs and the GUI calls it once it has built its set.
+void ApplyModeDefaults(Options& options);
+
 bool ParseArgs(int argc, wchar_t** argv, Options& options, std::wstring& error);
 /* Decimal or 0x-prefixed hex; rejects zero and trailing garbage. */
 bool ParseSeed(const std::wstring& text, uint64_t& seed);

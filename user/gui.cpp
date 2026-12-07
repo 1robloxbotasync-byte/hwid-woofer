@@ -262,7 +262,12 @@ HWND MakeCheck(HWND parent, int id, const wchar_t* text, int x, int y, int w)
  * BS_OWNERDRAW replaces the button type, so BS_AUTOCHECKBOX does nothing.
  * The tick state is ours; the ids below are contiguous on purpose.
  */
-bool g_checkState[5] = {false, false, false, false, false};
+/*
+ * Skip driver starts ticked: the filter is the one thing a kernel anti-cheat
+ * refuses, so the default has to leave it out. Untick it to get the disk and
+ * volume serials back and accept that the game stops launching.
+ */
+bool g_checkState[5] = {true, false, false, false, false};
 
 bool IsCheckId(int id)
 {
@@ -517,6 +522,10 @@ void StartJob(app::Mode mode)
     options->dryRun = CheckState(kIdDryRun);
     options->reveal = CheckState(kIdReveal);
     options->verbose = true;
+    /* The tick is the whole decision: skipped driver means user-mode identity. */
+    options->kernel = !options->noDriver;
+    options->gameSafe = options->noDriver;
+    app::ApplyModeDefaults(*options);
     if (mode == app::Mode::Reapply) {
         options->keepProfile = true;
     }
