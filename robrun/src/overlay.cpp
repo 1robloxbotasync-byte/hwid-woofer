@@ -34,7 +34,7 @@ IDXGISwapChain*         g_swap = nullptr;
 ID3D11RenderTargetView* g_rtv = nullptr;
 
 HWND g_hwnd = nullptr;
-bool g_menu = false;
+bool g_menu_open = false;
 bool g_running = true;
 int  g_sw = 0;
 int  g_sh = 0;
@@ -101,7 +101,41 @@ void check_for_update() {
     }).detach();
 }
 
+constexpr UINT kTrayMsg  = WM_APP + 1;
+constexpr int  kMenuShow = 1001;
+constexpr int  kMenuEsp  = 1002;
+constexpr int  kMenuInj  = 1003;
+constexpr int  kMenuQuit = 1004;
+
+void set_menu_mode(bool want_open);
+
+void show_tray_menu(HWND h) {
+    POINT pt{};
+    GetCursorPos(&pt);
+    HMENU m = CreatePopupMenu();
+    AppendMenuW(m, MF_STRING, kMenuShow, g_menu_open ? L"Hide menu" : L"Show menu");
+    AppendMenuW(m, MF_STRING, kMenuEsp, L"Toggle ESP");
+    AppendMenuW(m, MF_STRING, kMenuInj, L"Inject probe");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING, kMenuQuit, L"Quit");
+    SetForegroundWindow(h);
+    const UINT cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, h, nullptr);
+    DestroyMenu(m);
+    switch (cmd) {
+    case kMenuShow: set_menu_mode(!g_menu_open); break;
+    case kMenuEsp:  if (g_cfg) g_cfg->esp_enabled = !g_cfg->esp_enabled; break;
+    case kMenuInj:  g_injected = false; break;
+    case kMenuQuit: g_running = false; break;
+    default: break;
+    }
+}
+
 LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
+    if (msg == kTrayMsg) {
+        if (LOWORD(l) == WM_RBUTTONUP) show_tray_menu(h);
+        else if (LOWORD(l) == WM_LBUTTONDBLCLK) set_menu_mode(!g_menu_open);
+        return 0;
+    }
     if (ImGui_ImplWin32_WndProcHandler(h, msg, w, l)) return TRUE;
 
     const bool key_down = (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN);
@@ -125,6 +159,12 @@ LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM w, LPARAM l) {
         return 0;
     }
 
+    if (msg == WM_DISPLAYCHANGE) {
+        g_sw = GetSystemMetrics(SM_CXSCREEN);
+        g_sh = GetSystemMetrics(SM_CYSCREEN);
+        if (!g_menu_open) SetWindowPos(h, HWND_TOPMOST, 0, 0, g_sw, g_sh, SWP_SHOWWINDOW);
+        return 0;
+    }
     if (msg == WM_DESTROY) { PostQuitMessage(0); return 0; }
     return DefWindowProcW(h, msg, w, l);
 }
@@ -134,6 +174,44 @@ void set_clickthrough(bool on) {
     if (on) ex |= (WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW);
     else    ex &= ~WS_EX_TRANSPARENT;
     SetWindowLongW(g_hwnd, GWL_EXSTYLE, ex);
+}
+
+// Closed: full-screen, click-through, draws only the ESP.
+// Open: shrunk to the menu rect and interactive, so the taskbar and every other
+// window stay clickable while the menu is up.
+void set_menu_mode(bool want_open) {
+    g_menu_open = want_open;
+    if (!g_hwnd) return;
+
+    if (g_menu_open) {
+        set_clickthrough(false);
+        const int w = 560, h = 640;
+        SetWindowPos(g_hwnd, HWND_TOPMOST, 60, 60, w, h, SWP_SHOWWINDOW);
+        SetForegroundWindow(g_hwnd);
+    } else {
+        SetWindowPos(g_hwnd, HWND_TOPMOST, 0, 0, g_sw, g_sh, SWP_SHOWWINDOW);
+        set_clickthrough(true);
+    }
+}
+
+void add_tray(HWND h) {
+    NOTIFYICONDATAW nid{};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = h;
+    nid.uID = 1;
+    nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    nid.uCallbackMessage = kTrayMsg;
+    nid.hIcon = LoadIconA(nullptr, IDI_APPLICATION);
+    wcscpy_s(nid.szTip, L"ROB RUN");
+    Shell_NotifyIconW(NIM_ADD, &nid);
+}
+
+void remove_tray(HWND h) {
+    NOTIFYICONDATAW nid{};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = h;
+    nid.uID = 1;
+    Shell_NotifyIconW(NIM_DELETE, &nid);
 }
 
 bool create_window(HINSTANCE inst) {
@@ -161,6 +239,9 @@ bool create_window(HINSTANCE inst) {
     SetLayeredWindowAttributes(g_hwnd, RGB(0, 0, 0), 255, LWA_COLORKEY);
     // Keep the overlay out of captures: clips, screenshots and OBS miss it.
     SetWindowDisplayAffinity(g_hwnd, WDA_EXCLUDEFROMCAPTURE);
+    SetWindowTextW(g_hwnd, L"ROB RUN");
+    SendMessageW(g_hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(LoadIconA(nullptr, IDI_APPLICATION)));
+    SendMessageW(g_hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(LoadIconA(nullptr, IDI_APPLICATION)));
     ShowWindow(g_hwnd, SW_SHOW);
     UpdateWindow(g_hwnd);
     return true;
@@ -265,6 +346,9 @@ ImU32 to_col(const float* c, int a = 235) {
 
 void draw_esp() {
     if (!g_cfg->esp_enabled) return;
+    // While the menu is open the window is menu-sized, so screen-space ESP
+    // would land outside it. Draw only in overlay mode.
+    if (g_menu_open) return;
     ImDrawList* dl = ImGui::GetBackgroundDrawList();
     if (!dl) return;
 
@@ -403,11 +487,11 @@ void resolve_probe() {
 }
 
 void draw_menu() {
-    if (!g_menu) return;
+    if (!g_menu_open) return;
 
     ImGui::SetNextWindowSize(ImVec2(460, 540), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowPos(ImVec2(60, 60), ImGuiCond_FirstUseEver);
-    ImGui::Begin("ROB RUN", &g_menu, ImGuiWindowFlags_NoCollapse);
+    ImGui::Begin("ROB RUN", &g_menu_open, ImGuiWindowFlags_NoCollapse);
 
     if (g_proc.alive()) ImGui::TextColored(ImVec4(0.4f, 0.9f, 0.4f, 1.f), "attached  pid %lu  (%s)", g_proc.pid(), g_driver_ok ? "driver" : "rpm");
     else               ImGui::TextColored(ImVec4(0.9f, 0.4f, 0.4f, 1.f), "waiting for %s", g_cfg->process_name.c_str());
@@ -579,12 +663,7 @@ void handle_hotkeys() {
     static bool insert_down = false;
     const bool down = (GetAsyncKeyState(VK_INSERT) & 0x8000) != 0;
     if (down && !insert_down) {
-        g_menu = !g_menu;
-        set_clickthrough(!g_menu);
-        if (g_menu) {
-            SetForegroundWindow(g_hwnd);
-            SetWindowPos(g_hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
-        }
+        set_menu_mode(!g_menu_open);
     }
     insert_down = down;
 
@@ -607,6 +686,7 @@ int run(Config* cfg) {
 
     HINSTANCE inst = GetModuleHandleW(nullptr);
     if (!create_window(inst)) return 1;
+    add_tray(g_hwnd);
     if (!create_device()) return 1;
 
     IMGUI_CHECKVERSION();
@@ -615,6 +695,9 @@ int run(Config* cfg) {
     ImGui::StyleColorsDark();
     ImGui_ImplWin32_Init(g_hwnd);
     ImGui_ImplDX11_Init(g_dev, g_ctx);
+
+    // Start as a visible app window, not a silent background process.
+    set_menu_mode(true);
 
     LARGE_INTEGER freq{}, start{}, now{};
     QueryPerformanceFrequency(&freq);
@@ -670,6 +753,7 @@ int run(Config* cfg) {
     ImGui_ImplDX11_Shutdown();
     ImGui_ImplWin32_Shutdown();
     ImGui::DestroyContext();
+    remove_tray(g_hwnd);
     if (g_rtv) g_rtv->Release();
     if (g_swap) g_swap->Release();
     if (g_ctx) g_ctx->Release();
