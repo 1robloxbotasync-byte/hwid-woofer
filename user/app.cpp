@@ -63,6 +63,11 @@ void PrintUsage()
     util::Log(util::Level::Info, L"  --no-network     skip MAC overrides");
     util::Log(util::Level::Info, L"  --no-task        do not register the boot reapply task");
     util::Log(util::Level::Info, L"  --no-restart     do not cycle adapters after MAC change");
+    util::Log(util::Level::Info, L"  --gamesafe       user-mode identity only: no kernel service, no");
+    util::Log(util::Level::Info, L"                   reapply task, so a kernel anti-cheat has no driver");
+    util::Log(util::Level::Info, L"                   of ours to find. Disk, volume and SMBIOS spoofs");
+    util::Log(util::Level::Info, L"                   need the filter and are skipped. Temp keeps its");
+    util::Log(util::Level::Info, L"                   drop-back.");
     util::Log(util::Level::Info, L"  --keep-profile   reuse the existing profile instead of regenerating");
     util::Log(util::Level::Info, L"  --stage          perma: write the service and its config for the");
     util::Log(util::Level::Info, L"                   next boot instead of starting the driver now");
@@ -177,6 +182,8 @@ bool ParseArgs(int argc, wchar_t** argv, Options& options, std::wstring& error)
             options.stage = true;
         } else if (arg == L"--byovd") {
             options.byovd = true;
+        } else if (arg == L"--gamesafe") {
+            options.gameSafe = true;
         } else if (arg == L"--reveal") {
             options.reveal = true;
         } else if (arg == L"-v" || arg == L"--verbose") {
@@ -225,6 +232,25 @@ bool ParseArgs(int argc, wchar_t** argv, Options& options, std::wstring& error)
 
 void ApplyDefaults(Options& options)
 {
+    /*
+     * Game-safe is the one mode a kernel anti-cheat can survive: the identity
+     * is written through user-mode surfaces that persist on their own, and
+     * nothing of ours is resident in the kernel for Hyperion, EAC or BattlEye
+     * to enumerate. The disk, volume and SMBIOS spoofs are filter-backed and
+     * therefore mutually exclusive with that.
+     */
+    if (options.gameSafe) {
+        options.noDriver = true;
+        /*
+         * Temp mode's drop-back task is the only task worth keeping: it runs
+         * --restore, touches nothing in the kernel and is what makes temp
+         * temp. Every other gamesafe mode skips the boot task, because a
+         * reapply at boot is how the driver would come back on its own.
+         */
+        if (options.mode != Mode::Temp) {
+            options.noTask = true;
+        }
+    }
     if (options.profilePath.empty()) {
         options.profilePath = util::JoinPath(util::ExeDirectory(), L"profile.ini");
     }

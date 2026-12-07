@@ -45,6 +45,11 @@ struct Options {
     /* Clear driver signature enforcement through a signed vulnerable driver
        instead of enabling test signing. See byovd.h. */
     bool byovd = false;
+    /* User-mode identity only. No kernel service and no boot task, so a
+       kernel anti-cheat has no driver of ours to enumerate. Implies
+       noDriver and noTask; disk, volume and SMBIOS spoofs need the driver
+       and are skipped. */
+    bool gameSafe = false;
     /* Set when this restore is the one temp mode scheduled for the next boot. */
     bool tempRestore = false;
     uint64_t seed = 0;

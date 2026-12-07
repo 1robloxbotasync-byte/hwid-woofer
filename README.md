@@ -664,6 +664,71 @@ build.ps1               builds both halves, the setup, signing helpers
 - Re-spoofing without a reboot leaves stale caches in services that already
   read the old values.
 
+## Games that run a kernel anti-cheat
+
+Roblox (Hyperion/Byfron), EAC and BattlEye do not care that the identity looks
+different. They care that something of ours is resident in the kernel:
+
+| signal | who trips on it | gamesafe fixes it |
+|---|---|---|
+| `storhlp.sys` minifilter loaded | Hyperion, EAC, BattlEye | yes - no service at all |
+| BYOVD (`kdu.exe`) clearing the signature check | Hyperion, EAC | yes - never armed |
+| test signing on | Hyperion | yes |
+| boot reapply task re-loading the driver | all of them, next boot | yes - no reapply task |
+| spoofed MachineGuid / SMBIOS / MAC | nobody | kept |
+
+The observed symptom when the filter is live is not an error dialog: the game
+process is created and killed before it can write a log line. `RobloxPlayerBeta.exe`
+exits, nothing appears in `%LOCALAPPDATA%\Roblox\logs`.
+
+### The mode
+
+```
+hwidspoof-cli.exe --spoof --gamesafe
+hwidspoof-cli.exe --temp  --gamesafe
+```
+
+`--gamesafe` implies `--no-driver` and (outside temp mode) `--no-task`. It keeps
+every surface that works from user mode and persists on its own:
+
+- MachineGuid, ProductId, InstallDate, HwProfileGuid
+- SQM MachineId, SusClientId, ComputerHardwareId
+- `SystemInformation\*` and `HARDWARE\DESCRIPTION\System\BIOS\*`
+- host name
+- monitor EDID serials
+- the `mssmbios\Data\SMBiosData` table (the driver normally does this in
+  physical memory; user mode can write the registry copy `mssmbios` serves)
+- the MAC override on every adapter
+
+It drops the two things that require a resident filter, because they cannot be
+faked while the driver is unloaded:
+
+- physical disk serial / model / firmware
+- volume serial per drive letter
+
+That is the trade. A fingerprint assembled from MachineGuid + SMBIOS UUID +
+MAC still changes; a fingerprint that reads the disk serial directly does not.
+
+### Temp plus gamesafe
+
+`--temp --gamesafe` keeps its drop-back task. That task runs `--restore`, which
+is user mode only, so it does not reintroduce a driver at boot. The identity
+reverts at the next boot as temp mode promises.
+
+### If the game still refuses
+
+Unload first, then check the machine is actually clean before blaming the
+identity:
+
+```
+hwidspoof-cli.exe --unload
+sc query StorHlp          -> should be "The specified service does not exist"
+hwidspoof-cli.exe --status  -> "driver not loaded"
+```
+
+A filter that is still mid-unload shows `STOP_PENDING`; only a reboot retires
+it, and the game will keep refusing until that reboot happens.
+
 ---
 
 ## False positives
