@@ -45,11 +45,15 @@ struct Options {
     /* Clear driver signature enforcement through a signed vulnerable driver
        instead of enabling test signing. See byovd.h. */
     bool byovd = false;
-    /* User-mode identity only. No kernel service and no boot task, so a
-       kernel anti-cheat has no driver of ours to enumerate. Implies
-       noDriver and noTask; disk, volume and SMBIOS spoofs need the driver
-       and are skipped. */
+    /* User-mode identity only - the default for every applying mode. No
+       kernel service, so a kernel anti-cheat has no driver of ours to
+       enumerate. Disk and volume serials need the filter and are skipped;
+       the SMBIOS table still changes through the mssmbios registry copy. */
     bool gameSafe = false;
+    /* Opt back in to the filter-backed disk and volume spoofs. Those are
+       the only surfaces a game with a kernel anti-cheat will refuse, so
+       this is an explicit request, never a default. */
+    bool kernel = false;
     /* Set when this restore is the one temp mode scheduled for the next boot. */
     bool tempRestore = false;
     uint64_t seed = 0;

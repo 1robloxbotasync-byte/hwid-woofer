@@ -63,11 +63,12 @@ void PrintUsage()
     util::Log(util::Level::Info, L"  --no-network     skip MAC overrides");
     util::Log(util::Level::Info, L"  --no-task        do not register the boot reapply task");
     util::Log(util::Level::Info, L"  --no-restart     do not cycle adapters after MAC change");
-    util::Log(util::Level::Info, L"  --gamesafe       user-mode identity only: no kernel service, no");
-    util::Log(util::Level::Info, L"                   reapply task, so a kernel anti-cheat has no driver");
-    util::Log(util::Level::Info, L"                   of ours to find. Disk, volume and SMBIOS spoofs");
-    util::Log(util::Level::Info, L"                   need the filter and are skipped. Temp keeps its");
-    util::Log(util::Level::Info, L"                   drop-back.");
+    util::Log(util::Level::Info, L"  --gamesafe       the default, stated out loud: user-mode identity");
+    util::Log(util::Level::Info, L"                   only, no kernel service, so a kernel anti-cheat has");
+    util::Log(util::Level::Info, L"                   nothing of ours to find. Temp and perma both.");
+    util::Log(util::Level::Info, L"  --kernel         opt in to the filter-backed disk and volume");
+    util::Log(util::Level::Info, L"                   serials. That filter is what a kernel anti-cheat");
+    util::Log(util::Level::Info, L"                   refuses, so games stop working while it is live.");
     util::Log(util::Level::Info, L"  --keep-profile   reuse the existing profile instead of regenerating");
     util::Log(util::Level::Info, L"  --stage          perma: write the service and its config for the");
     util::Log(util::Level::Info, L"                   next boot instead of starting the driver now");
@@ -184,6 +185,8 @@ bool ParseArgs(int argc, wchar_t** argv, Options& options, std::wstring& error)
             options.byovd = true;
         } else if (arg == L"--gamesafe") {
             options.gameSafe = true;
+        } else if (arg == L"--kernel") {
+            options.kernel = true;
         } else if (arg == L"--reveal") {
             options.reveal = true;
         } else if (arg == L"-v" || arg == L"--verbose") {
@@ -239,17 +242,25 @@ void ApplyDefaults(Options& options)
      * to enumerate. The disk, volume and SMBIOS spoofs are filter-backed and
      * therefore mutually exclusive with that.
      */
-    if (options.gameSafe) {
+    /*
+     * Every applying mode is user-mode first. A kernel anti-cheat refuses the
+     * machine because of a resident filter, not because the identity changed,
+     * so the default writes only surfaces that survive on their own: registry,
+     * MAC, host name, EDID and the mssmbios registry table. --kernel puts the
+     * disk and volume serials back in play and gives that refusal back.
+     *
+     * The boot task stays: for perma it already runs --reapply --no-driver
+     * --no-network, which is what republishes the SMBIOS table after mssmbios
+     * restores the firmware copy at boot. A scheduled task is not a kernel
+     * module, so it costs nothing with an anti-cheat watching.
+     */
+    const bool applying = options.mode == Mode::Spoof ||
+                          options.mode == Mode::Temp ||
+                          options.mode == Mode::Install;
+    if (applying && !options.kernel) {
+        options.gameSafe = true;
         options.noDriver = true;
-        /*
-         * Temp mode's drop-back task is the only task worth keeping: it runs
-         * --restore, touches nothing in the kernel and is what makes temp
-         * temp. Every other gamesafe mode skips the boot task, because a
-         * reapply at boot is how the driver would come back on its own.
-         */
-        if (options.mode != Mode::Temp) {
-            options.noTask = true;
-        }
+        options.byovd = false;
     }
     if (options.profilePath.empty()) {
         options.profilePath = util::JoinPath(util::ExeDirectory(), L"profile.ini");
@@ -524,7 +535,16 @@ int DoStatus(const Options& options)
      */
     const bool attested = gate.signer.find(L"Microsoft") != std::wstring::npos ||
                           gate.authority.find(L"Microsoft") != std::wstring::npos;
-    if (gate.testSigning) {
+    if (!gate.serviceRunning && !gate.testSigning) {
+        /*
+         * The default state. No service of ours is loaded and the boot policy
+         * is untouched, which is the only configuration a kernel anti-cheat
+         * has no complaint about. The disk and volume serials are real here;
+         * everything the user-mode pass writes is still spoofed.
+         */
+        util::Log(util::Level::Ok,
+                  L"  game ready         yes - user-mode identity, nothing resident in the kernel");
+    } else if (gate.testSigning) {
         util::Log(util::Level::Warn,
                   L"  game ready         no - test signing is on, kernel anti-cheat will not run");
     } else if (gate.serviceRunning && (attested || byovdState.found)) {

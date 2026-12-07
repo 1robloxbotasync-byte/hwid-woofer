@@ -681,15 +681,23 @@ The observed symptom when the filter is live is not an error dialog: the game
 process is created and killed before it can write a log line. `RobloxPlayerBeta.exe`
 exits, nothing appears in `%LOCALAPPDATA%\Roblox\logs`.
 
-### The mode
+### It is the default
+
+Every applying mode is user-mode first, so temp and perma both stay playable
+without a flag:
 
 ```
-hwidspoof-cli.exe --spoof --gamesafe
-hwidspoof-cli.exe --temp  --gamesafe
+hwidspoof-cli.exe --spoof
+hwidspoof-cli.exe --temp
+hwidspoof-cli.exe --install
 ```
 
-`--gamesafe` implies `--no-driver` and (outside temp mode) `--no-task`. It keeps
-every surface that works from user mode and persists on its own:
+`--gamesafe` is accepted and means the same thing, for when the intent should
+be written down. `--kernel` is the opt-in that puts the filter back and gives
+the anti-cheat refusal back with it.
+
+The default keeps every surface that works from user mode and persists on its
+own:
 
 - MachineGuid, ProductId, InstallDate, HwProfileGuid
 - SQM MachineId, SusClientId, ComputerHardwareId
@@ -709,11 +717,32 @@ faked while the driver is unloaded:
 That is the trade. A fingerprint assembled from MachineGuid + SMBIOS UUID +
 MAC still changes; a fingerprint that reads the disk serial directly does not.
 
-### Temp plus gamesafe
+### The scheduled tasks stay, and they are fine
 
-`--temp --gamesafe` keeps its drop-back task. That task runs `--restore`, which
-is user mode only, so it does not reintroduce a driver at boot. The identity
-reverts at the next boot as temp mode promises.
+Temp registers a drop-back task that runs `--restore`, and perma registers a
+reapply task that runs `--reapply --no-driver --no-network --no-task`. Both are
+user mode. The perma one exists because `mssmbios` puts the firmware table back
+at every boot, so the rewrite has to happen again after it does.
+
+A scheduled task is not a kernel module. Hyperion, EAC and BattlEye do not
+enumerate it, so keeping these costs nothing with a game watching.
+
+### Getting the disk and volume serials back
+
+```
+hwidspoof-cli.exe --spoof --kernel
+```
+
+That loads `storhlp.sys` and patches disk and volume serials. It also means the
+game stops launching until you unload:
+
+```
+hwidspoof-cli.exe --unload      # or reboot
+```
+
+There is no configuration where both are live. The filter has to be resident to
+answer those queries, and a resident non-Microsoft filter is the thing the
+anti-cheat refuses.
 
 ### If the game still refuses
 
