@@ -1,0 +1,143 @@
+name: Release
+
+# Builds the user-mode binaries on every push to main and republishes the
+# rolling "latest" release. Tags like v2.4.1 also cut a fixed, versioned
+# release that never moves.
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Read version
+        id: ver
+        shell: pwsh
+        run: |
+          $text = Get-Content 'shared\version.h' -Raw
+          if ($text -notmatch '#define HWID_VERSION_STRING "([^"]+)"') {
+            throw 'shared/version.h has no HWID_VERSION_STRING'
+          }
+          $v = $Matches[1]
+          "version=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "version $v"
+
+      - name: Build user binaries
+        shell: pwsh
+        run: |
+          .\build.ps1 -UserOnly -NoSetup
+
+      - name: Stage artifacts
+        id: stage
+        shell: pwsh
+        run: |
+          $v = '${{ steps.ver.outputs.version }}'
+          $stage = 'release-stage'
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+
+          $files = @()
+          foreach ($f in @('hwidspoof.exe','hwidspoof-cli.exe')) {
+            $src = Join-Path 'exe' $f
+            if (-not (Test-Path $src)) { throw "build output missing: $src" }
+            Copy-Item $src $stage -Force
+            $files += (Join-Path $stage $f)
+          }
+
+          $lines = foreach ($f in $files) {
+            $h = (Get-FileHash $f -Algorithm SHA256).Hash.ToLower()
+            "{0}  {1}" -f $h, (Split-Path $f -Leaf)
+          }
+          $lines | Set-Content (Join-Path $stage 'SHA256SUMS.txt') -Encoding ascii
+
+          $zip = "hwidspoof-user-$v.zip"
+          Compress-Archive -Path (Join-Path $stage '*') -DestinationPath (Join-Path $stage $zip) -Force
+
+          New-Item -ItemType Directory -Force -Path 'out' | Out-Null
+          Copy-Item (Join-Path $stage '*') 'out' -Force
+          "zip=$zip" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Get-ChildItem 'out' | Format-Table Name,Length -AutoSize
+
+      - name: Build release notes
+        id: notes
+        shell: pwsh
+        run: |
+          $v = '${{ steps.ver.outputs.version }}'
+          $sha = '${{ github.sha }}'.Substring(0,7)
+          $body = @"
+          **HWID Spoofer $v** — built from `$sha` on $(Get-Date -Format 'yyyy-MM-dd HH:mm') UTC.
+
+          ### Assets
+          | file | what it is |
+          | --- | --- |
+          | `hwidspoof.exe` | GUI — apply, verify, restore |
+          | `hwidspoof-cli.exe` | CLI — scriptable, `--spoof` / `--restore` |
+          | `hwidspoof-user-$v.zip` | both binaries plus SHA256SUMS |
+          | `SHA256SUMS.txt` | SHA-256 of every asset |
+
+          ```
+          hwidspoof-cli.exe --spoof      # new identity, apply it
+          hwidspoof-cli.exe --verify     # live values vs stored profile
+          hwidspoof-cli.exe --restore    # put the machine back
+          ```
+
+          ### Driver
+          `storhlp.sys` is **not** in this build. The kernel driver and the
+          installer need the WDK and a signing certificate, so build them
+          locally:
+
+          ```
+          .\build.ps1 -Sign              # test cert, user + driver
+          .\build.ps1 -Certificate .\codesign.pfx -CertificatePassword '...'
+          ```
+
+          These binaries are **unsigned** — Windows SmartScreen will warn on
+          first run.
+          "@
+          $body | Out-File -FilePath 'release-notes.md' -Encoding utf8
+          "body<<EOF" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          $body | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "EOF" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Publish rolling release
+        if: github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $v = '${{ steps.ver.outputs.version }}'
+          gh release delete latest --repo $env:GITHUB_REPOSITORY --yes --cleanup-tag 2>$null
+          $assets = Get-ChildItem 'out' -File | ForEach-Object { $_.FullName }
+          gh release create latest --repo $env:GITHUB_REPOSITORY `
+            --title "HWID Spoofer $v (latest)" `
+            --notes-file release-notes.md `
+            --target ${{ github.sha }} `
+            @assets
+          gh release edit latest --repo $env:GITHUB_REPOSITORY --latest
+
+      - name: Publish versioned release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          gh release delete $tag --repo $env:GITHUB_REPOSITORY --yes --cleanup-tag 2>$null
+          $assets = Get-ChildItem 'out' -File | ForEach-Object { $_.FullName }
+          gh release create $tag --repo $env:GITHUB_REPOSITORY `
+            --title "HWID Spoofer $tag" `
+            --notes-file release-notes.md `
+            --target ${{ github.sha }} `
+            @assets
